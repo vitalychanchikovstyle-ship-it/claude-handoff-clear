@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""ctxh — handoff + clear вместо автокомпакта .
+
+Вызовы:
+  ctxh hook <SessionStart|UserPromptSubmit|Stop|PreCompact>   (вход хука — stdin JSON)
+  ctxh request <причина>    модель сама просит сброс
+  ctxh worker <thread_id>   фоновый исполнитель (запускается из Stop)
+  ctxh status               состояние треда (для отладки и приёмки)
+Без BB_THREAD_ID в окружении сразу выходит с кодом 0.
+Порог — доля окна, переменная CTXH_THRESHOLD (по умолчанию 0.15).
+"""
+import fcntl, hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+HOME = Path.home()
+CTXH_DIR = HOME / ".claude" / "handoff"
+STORAGE = HOME / ".bb" / "thread-storage"
+RULES = str(CTXH_DIR / "handoff-rules.md")
+THRESHOLD = float(os.environ.get("CTXH_THRESHOLD", "0.15"))
+INSERT_MAX = 9000
+IDLE_WAIT = 60
+CLEAR_TIMEOUT = 30
+SECTIONS = ["## Цель и рамки", "## Состояние", "## Дальнейшие действия", "## Прочитать при старте"]
+MODE_RE = re.compile(r"Режим:\s*(continue|await-user|finished)\b")
+
+TID = os.environ.get("BB_THREAD_ID", "")
+TDIR = STORAGE / TID if TID else None
+
+
+# ---------- утилиты ----------
+def utc(fmt="%Y-%m-%dT%H:%M:%SZ", t=None):
+    return time.strftime(fmt, time.gmtime(t if t is not None else time.time()))
+
+
+def bb(*args, timeout=20):
+    exe = os.environ.get("BB_CLI") or "bb"
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return None, "", "timeout"
+    except Exception as e:  # noqa
+        return None, "", str(e)
+
+
+def oplog(msg):
+    TDIR.mkdir(parents=True, exist_ok=True)
+    with open(TDIR / "ops.log", "a", encoding="utf-8") as f:
+        f.write(f"{utc()}  {msg}\n")
+
+
+class Op:
+    """op.json под блокировкой: with Op() as op: op.d[...] = ...; сохраняется на выходе."""
+
+    def __enter__(self):
+        TDIR.mkdir(parents=True, exist_ok=True)
+        self.lf = open(TDIR / "op.lock", "w")
+        fcntl.flock(self.lf, fcntl.LOCK_EX)
+        try:
+            self.d = json.loads((TDIR / "op.json").read_text())
+        except Exception:
+            self.d = {}
+        self.d.setdefault("state", "NONE")
+        return self
+
+    def __exit__(self, *a):
+        tmp = TDIR / "op.json.tmp"
+        tmp.write_text(json.dumps(self.d, ensure_ascii=False, indent=1))
+        os.replace(tmp, TDIR / "op.json")
+        fcntl.flock(self.lf, fcntl.LOCK_UN)
+        self.lf.close()
+
+    def reset(self):
+        for k in ("reason", "req_time", "checks", "copy", "nnn", "transcript", "tokens", "pct", "session_id"):
+            self.d.pop(k, None)
+        self.d["state"] = "NONE"
+
+    def fails(self, sid):
+        return self.d.get("fails", 0) if self.d.get("fails_session") == sid else 0
+
+    def add_fail(self, sid):
+        self.d["fails"] = self.fails(sid) + 1
+        self.d["fails_session"] = sid
+
+
+def switched_off():
+    if (CTXH_DIR / "OFF").exists() or (TDIR / "handoff.off").exists():
+        return True
+    try:
+        projects = (CTXH_DIR / "off-projects").read_text().split()
+        return os.environ.get("BB_PROJECT_ID", "") in projects
+    except Exception:
+        return False
+
+
+def context_usage(sid):
+    """(tokens, window) из bb thread context; None, если значения нет или оно от другой сессии."""
+    rc, out, _ = bb("thread", "context", TID, "--json")
+    try:
+        u = json.loads(out)["usage"]
+        snap_sid = (u.get("snapshot") or {}).get("providerSessionId")
+        if snap_sid and sid and snap_sid != sid:
+            return None
+        used, win = u.get("usedTokens"), u.get("modelContextWindow")
+        if isinstance(used, int) and isinstance(win, int) and win > 0:
+            return used, win
+    except Exception:
+        pass
+    return None
+
+
+def thread_info():
+    rc, out, _ = bb("thread", "show", TID, "--json")
+    try:
+        d = json.loads(out)
+        return d.get("thread", d)
+    except Exception:
+        return None
+
+
+def background_busy():
+    t = thread_info()
+    if t is None or (t.get("activeBackgroundAgentCount") or 0) > 0:
+        return True
+    rc, out, _ = bb("thread", "background-tasks", "list", TID, "--json")
+    try:
+        return len(json.loads(out).get("backgroundTasks", [])) > 0
+    except Exception:
+        return True
+
+
+def next_nnn():
+    n = 0
+    for p in (TDIR / "transcripts").glob("*_session-*"):
+        m = re.search(r"_session-(\d{3})", p.name)
+        if m:
+            n = max(n, int(m.group(1)))
+    return f"{n + 1:03d}"
+
+
+def handoff_errors(text):
+    errs = [f"нет раздела «{s}»" for s in SECTIONS if not re.search(r"^" + re.escape(s), text, re.M)]
+    if not MODE_RE.search(text):
+        errs.append("нет строки «Режим: continue|await-user|finished»")
+    tok = os.environ.get("BB_THREAD_TOKEN")
+    if tok and tok in text:
+        errs.append("в тексте значение BB_THREAD_TOKEN — убери его")
+    return errs
+
+
+def ask_handoff(reason, extra=""):
+    what = "«сбрасываемся» от пользователя" if reason == "пользователь" else reason
+    s = (f"[handoff] Пора сбросить контекст треда ({what}). Напиши {TDIR}/HANDOFF.md по {RULES} "
+         f"(§6 шаблон): обязательно разделы «## Цель и рамки», «## Состояние», «## Дальнейшие действия», "
+         f"«## Прочитать при старте» и строка «Режим: continue|await-user|finished». ")
+    if reason == "пользователь":
+        s += "Пользователь сам попросил сброс — в «## Ошибки и тупики» опиши, что пробовали и почему не сработало. "
+    return s + extra + "Больше ничего не делай и закончи ход — очистку выполнит код."
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+# ---------- хуки ----------
+def hook_stop(inp):
+    sid = inp.get("session_id", "")
+    chained = bool(inp.get("stop_hook_active"))
+    with Op() as op:
+        d = op.d
+        d["last_session"] = sid
+        st = d["state"]
+        if st == "CLEARING" and d.get("session_id") == sid:
+            oplog(f"Stop в CLEARING той же сессии — clear не прошёл, старая сессия жива → NONE")
+            op.reset()
+            return
+        if st == "FROZEN" and d.get("session_id") == sid:
+            oplog("новый ход после handoff до очистки → отмена (NONE)")
+            op.reset()
+            return
+        if st in ("FROZEN", "CLEARING", "CLEARED"):
+            return
+        if d.get("ban_session") == sid or op.fails(sid) >= 2:
+            return
+        if st == "NONE":
+            if chained:  # продолжение после нашего же block — новых запросов не заводим
+                return
+            u = context_usage(sid)
+            if not u or u[0] / u[1] < THRESHOLD:
+                return
+            if background_busy():
+                oplog(f"порог {u[0]}, но есть фоновые задачи — не запрашиваю")
+                return
+            d.update(state="REQUESTED", reason="порог", req_time=time.time(), checks=0,
+                     tokens=u[0], pct=round(100 * u[0] / u[1], 1))
+            oplog(f"REQUESTED порог {u[0]} ({d['pct']}%)")
+            emit({"decision": "block", "reason": ask_handoff("порог")})
+            return
+        # REQUESTED
+        if background_busy():  # handoff должен быть написан после их завершения
+            d["req_time"] = time.time()
+            oplog("запрос ждёт: есть фоновые задачи")
+            return
+        hp = TDIR / "HANDOFF.md"
+        fresh = hp.exists() and hp.stat().st_mtime > d.get("req_time", 0)
+        if not fresh:
+            if not chained:  # первый показ запроса (request/«сбрасываемся») — просто просим
+                emit({"decision": "block", "reason": ask_handoff(d.get("reason", "?"))})
+                return
+            errs = ["HANDOFF.md не обновлён после запроса"]
+        else:
+            errs = handoff_errors(hp.read_text(encoding="utf-8", errors="replace"))
+        if errs:
+            d["checks"] = d.get("checks", 0) + 1
+            if d["checks"] >= 2:
+                op.add_fail(sid)
+                oplog(f"отмена: handoff дважды не прошёл проверку ({'; '.join(errs)}); неудач в сессии {op.fails(sid)}")
+                op.reset()
+                tail = " Автосброс выключен до конца сессии." if op.fails(sid) >= 2 else ""
+                emit({"decision": "block", "reason": f"[handoff] Сброс отменён: handoff не прошёл проверку ({'; '.join(errs)}).{tail} Сообщи пользователю одной строкой и закончи ход."})
+                return
+            oplog(f"проверка handoff не прошла: {'; '.join(errs)}")
+            emit({"decision": "block", "reason": ask_handoff(d.get("reason", "?"), "Ошибки проверки: " + "; ".join(errs) + ". ")})
+            return
+        # прошло → FROZEN
+        nnn = next_nnn()
+        arch = TDIR / "handoff-archive"
+        arch.mkdir(exist_ok=True)
+        copy = arch / f"{utc('%Y-%m-%d')}_session-{nnn}.md"
+        if copy.exists():
+            copy.chmod(0o600)
+        copy.write_bytes(hp.read_bytes())
+        copy.chmod(0o400)
+        if "tokens" not in d:
+            u = context_usage(sid)
+            if u:
+                d.update(tokens=u[0], pct=round(100 * u[0] / u[1], 1))
+        d.update(state="FROZEN", session_id=sid, copy=str(copy), nnn=nnn,
+                 transcript=inp.get("transcript_path", ""))
+        oplog(f"FROZEN {copy.name}, причина {d.get('reason')}")
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "worker", TID],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def hook_prompt(inp):
+    sid = inp.get("session_id", "")
+    p = re.sub(r"^\[bb message from thread:[^\]]*\]\s*", "", (inp.get("prompt") or "").strip()).lower()
+    with Op() as op:
+        d = op.d
+        d["last_session"] = sid
+        if d["state"] == "FROZEN" and d.get("session_id") == sid and not p.startswith("сбрасываемся"):
+            oplog("сообщение пользователя после handoff до очистки → отмена (NONE)")
+            op.reset()
+        if p.startswith("не сбрасывай") or p.startswith("отложи сброс"):
+            d["ban_session"] = sid
+            if d["state"] == "REQUESTED":
+                op.reset()
+            oplog("«не сбрасывай»: запрет до конца сессии")
+            emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                  "additionalContext": "[handoff] Автосброс контекста отложен до конца этой сессии."}})
+        elif p.startswith("сбрасываемся"):  # явная просьба снимает запрет и счётчик неудач
+            for k in ("ban_session", "fails", "fails_session"):
+                d.pop(k, None)
+            if d["state"] == "NONE":
+                d.update(state="REQUESTED", reason="пользователь", req_time=time.time(), checks=0)
+                oplog("REQUESTED «сбрасываемся»")
+            if d["state"] == "REQUESTED":
+                emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                      "additionalContext": ask_handoff("пользователь")}})
+
+
+def hook_session_start(inp):
+    src = inp.get("source")
+    with Op() as op:
+        d = op.d
+        d["last_session"] = inp.get("session_id", "")
+        if src != "startup" or d["state"] not in ("CLEARING", "CLEARED"):
+            return
+        copy = Path(d.get("copy", ""))
+        try:
+            text = copy.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            text = None
+        head = f"[handoff] Контекст треда очищен (причина: {d.get('reason')}). "
+        if text is not None and len(text) <= INSERT_MAX:
+            ctx = head + f"Ниже handoff предыдущей сессии (копия: {copy}). Продолжай по нему.\n\n" + text
+        else:
+            ctx = head + f"Первым действием прочитай {copy} и продолжай по нему."
+        emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
+        oplog(f"SessionStart: handoff вставлен ({'текст' if text is not None and len(text) <= INSERT_MAX else 'ссылка'}, {len(text or '')} симв.), было {d['state']} → NONE")
+        op.reset()
+        d.pop("fails", None)
+        d.pop("fails_session", None)
+
+
+def hook_precompact(inp):
+    oplog(f"PreCompact trigger={inp.get('trigger')} — компакт до сброса (схема не успела)")
+
+
+# ---------- исполнитель ----------
+def tell(msg):
+    rc, out, err = bb("thread", "tell", TID, msg, "--json", timeout=30)
+    return rc == 0
+
+
+def archive_transcript(src, nnn):
+    """zstd -19 → zstd -t → zstd -dc | cmp → SHA256SUMS, ARCHIVE_LOG.md. Возвращает (ok, текст)."""
+    src = Path(src)
+    if not src.is_file():
+        return False, f"нет журнала {src}"
+    tdir = TDIR / "transcripts"
+    tdir.mkdir(exist_ok=True)
+    name = f"{utc('%Y-%m-%d')}_session-{nnn}.jsonl.zst"
+    out = tdir / name
+    h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    h1 = h(src)
+    steps = [["zstd", "-19", "-q", "-f", str(src), "-o", str(out)], ["zstd", "-t", "-q", str(out)]]
+    for c in steps:
+        if subprocess.run(c, capture_output=True).returncode != 0:
+            return False, f"ошибка: {' '.join(c[:2])}"
+    z = subprocess.Popen(["zstd", "-dc", str(out)], stdout=subprocess.PIPE)
+    cmp = subprocess.run(["cmp", "-", str(src)], stdin=z.stdout, capture_output=True)
+    z.wait()
+    if cmp.returncode != 0 or z.returncode != 0:
+        return False, "ошибка: zstd -dc | cmp — не совпадает"
+    if h(src) != h1:
+        return False, "ошибка: журнал менялся во время копирования"
+    hz = h(out)
+    with open(tdir / "SHA256SUMS", "a") as f:
+        f.write(f"{hz}  {name}\n")
+    log = tdir / "ARCHIVE_LOG.md"
+    if not log.exists():
+        log.write_text("# Журнал архивов переписки треда\n\n| Файл | Источник | Создан (UTC) | Проверки |\n|---|---|---|---|\n", encoding="utf-8")
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(f"| {name} | {src.name} ({src.stat().st_size} байт, SHA-256 {h1[:8]}…{h1[-4:]} до и после) | {utc()} | `zstd -t`; `zstd -dc \\| cmp` — совпадает |\n")
+    return True, "ок"
+
+
+def worker():
+    with Op() as op:
+        if op.d["state"] != "FROZEN":
+            return
+        sid, reason = op.d.get("session_id"), op.d.get("reason")
+    t0 = time.time()
+    ready = False
+    while time.time() - t0 < IDLE_WAIT:
+        t = thread_info()
+        if t and t.get("status") == "idle" and not (t.get("activeBackgroundAgentCount") or 0):
+            if not background_busy():
+                ready = True
+                break
+        time.sleep(0.5)
+    with Op() as op:
+        if op.d["state"] != "FROZEN":  # отменено хуком (новое сообщение/ход)
+            return
+        if not ready:
+            op.add_fail(sid)
+            oplog(f"отмена: нет idle {IDLE_WAIT} с; неудач в сессии {op.fails(sid)}")
+            op.reset()
+            msg = f"[handoff] Сброс отменён: тред не освободился за {IDLE_WAIT} с."
+            ready = None
+        else:
+            op.d["state"] = "CLEARING"
+            oplog("CLEARING")
+    if ready is None:
+        tell(msg)
+        return
+    rc, out, err = bb("thread", "clear", TID, "--json", timeout=CLEAR_TIMEOUT)
+    with Op() as op:
+        if rc == 0:
+            op.d["state"] = "CLEARED"
+            d = dict(op.d)
+        elif rc is not None and "409" in (err + out):
+            oplog(f"clear → 409 (тред снова активен) → отмена (NONE)")
+            op.reset()
+            return
+        else:
+            oplog(f"clear: исход неизвестен (rc={rc}, {err.strip()[:200]}) — не повторяю, остаюсь в CLEARING")
+            d = None
+    if d is None:
+        tell("[handoff] Исход очистки неизвестен.")
+        return
+    time.sleep(1)  # дать Claude Code дописать хвост старого журнала
+    ok, atext = archive_transcript(d.get("transcript", ""), d.get("nnn", "000"))
+    tok = f"{d['tokens']} ток. ({d['pct']}%)" if "tokens" in d else "токены неизвестны"
+    oplog(f"CLEARED причина={reason} {tok} архив={atext}")
+    try:
+        m = MODE_RE.search(Path(d.get("copy", "")).read_text(encoding="utf-8", errors="replace"))
+        mode = m.group(1) if m else "continue"
+    except Exception:
+        mode = "continue"
+    nxt = {"continue": "Продолжай по handoff.",
+           "await-user": "Handoff в режиме await-user: одной строкой напомни пользователю, чего ждёшь, и закончи ход.",
+           "finished": "Handoff в режиме finished: одной строкой доложи итог и закончи ход."}[mode]
+    tell(f"[handoff] Контекст очищен: {reason}, {tok}. Архив: {atext}. {nxt}")
+
+
+# ---------- команды ----------
+def cmd_request(reason):
+    if switched_off():
+        print("Отказ: автосброс выключен (OFF / off-projects / handoff.off).")
+        return
+    with Op() as op:
+        d = op.d
+        sid = d.get("last_session", "")
+        if d.get("ban_session") == sid and sid:
+            print("Отказ: пользователь сказал «не сбрасывай» — до конца сессии сброс запрещён.")
+            return
+        if op.fails(sid) >= 2:
+            print("Отказ: две неудачи сброса в этой сессии — автосброс выключен до конца сессии.")
+            return
+        if d["state"] != "NONE":
+            print(f"Уже идёт сброс (состояние {d['state']}).")
+            return
+        d.update(state="REQUESTED", reason=reason or "просьба модели", req_time=time.time(), checks=0)
+        oplog(f"REQUESTED ctxh request: {d['reason']}")
+    print(ask_handoff(reason or "просьба модели"))
+
+
+def cmd_status():
+    try:
+        print((TDIR / "op.json").read_text())
+    except Exception:
+        print("{} (op.json нет)")
+    try:
+        print("".join((TDIR / "ops.log").read_text(encoding="utf-8").splitlines(True)[-15:]))
+    except Exception:
+        pass
+
+
+def main():
+    a = sys.argv[1:]
+    if not TID:
+        return
+    if a[:1] == ["worker"]:
+        return worker()
+    if a[:1] == ["request"]:
+        return cmd_request(" ".join(a[1:]).strip())
+    if a[:1] == ["status"]:
+        return cmd_status()
+    if a[:1] != ["hook"] or len(a) < 2:
+        print(__doc__)
+        return
+    try:
+        inp = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        inp = {}
+    if switched_off():
+        return
+    {"Stop": hook_stop, "UserPromptSubmit": hook_prompt, "SessionStart": hook_session_start,
+     "PreCompact": hook_precompact}.get(a[1], lambda i: None)(inp)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # хук никогда не ломает ход
+        try:
+            oplog(f"ОШИБКА ctxh {sys.argv[1:3]}: {type(e).__name__}: {e}")
+        except Exception:
+            pass
+    sys.exit(0)

@@ -1,0 +1,8 @@
+{
+  "hooks": {
+    "SessionStart":     [{"hooks": [{"type": "command", "command": "python3 ~/.claude/handoff/ctxh hook SessionStart", "timeout": 60}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 ~/.claude/handoff/ctxh hook UserPromptSubmit", "timeout": 60}]}],
+    "Stop":             [{"hooks": [{"type": "command", "command": "python3 ~/.claude/handoff/ctxh hook Stop", "timeout": 60}]}],
+    "PreCompact":       [{"hooks": [{"type": "command", "command": "python3 ~/.claude/handoff/ctxh hook PreCompact", "timeout": 60}]}]
+  }
+}
