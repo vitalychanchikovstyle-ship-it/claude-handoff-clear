@@ -2,7 +2,7 @@
 """ctxh — handoff + clear вместо автокомпакта .
 
 Вызовы:
-  ctxh hook <SessionStart|UserPromptSubmit|Stop|PreCompact>   (вход хука — stdin JSON)
+  ctxh hook <SessionStart|UserPromptSubmit|Stop|PreCompact|PreToolUse>   (вход хука — stdin JSON)
   ctxh request <причина>    модель сама просит сброс
   ctxh worker <thread_id>   фоновый исполнитель (запускается из Stop)
   ctxh status               состояние треда (для отладки и приёмки)
@@ -300,6 +300,25 @@ def hook_precompact(inp):
 
 
 # ---------- исполнитель ----------
+def hook_pretool(inp):
+    """Порог пройден → новые фоновые задачи не запускаем: сброс ждёт, пока фон пуст."""
+    name, ti = inp.get("tool_name", ""), inp.get("tool_input") or {}
+    bg = ti.get("run_in_background")
+    if not ((name in ("Agent", "Task") and bg is not False) or (name == "Bash" and bg is True)):
+        return
+    u = context_usage(inp.get("session_id", ""))
+    if not u or u[0] / u[1] < THRESHOLD:
+        return
+    oplog(f"PreToolUse: отклонён фоновый {name}, контекст {u[0]}")
+    emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+          "permissionDecisionReason": (
+              f"[handoff] Контекст {u[0] // 1000} тыс. — выше порога сброса. Новые фоновые задачи до сброса "
+              "не запускаются: сброс ждёт, пока фон пуст, а их результат пришёл бы в старую сессию. "
+              "Дождись уже запущенных и закончи ход — код запросит handoff и сбросит контекст; эту задачу "
+              "запиши в «Дальнейшие действия». Короткую задачу можно сделать сейчас без фона "
+              "(run_in_background: false).")}})
+
+
 def tell(msg):
     rc, out, err = bb("thread", "tell", TID, msg, "--json", timeout=30)
     return rc == 0
@@ -450,7 +469,7 @@ def main():
     if switched_off():
         return
     {"Stop": hook_stop, "UserPromptSubmit": hook_prompt, "SessionStart": hook_session_start,
-     "PreCompact": hook_precompact}.get(a[1], lambda i: None)(inp)
+     "PreCompact": hook_precompact, "PreToolUse": hook_pretool}.get(a[1], lambda i: None)(inp)
 
 
 if __name__ == "__main__":

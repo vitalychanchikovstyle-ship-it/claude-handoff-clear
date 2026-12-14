@@ -24,12 +24,15 @@ if os.path.exists(p):
     with open(p) as f:
         d = json.load(f)
 hooks = d.setdefault("hooks", {})
-for ev in ("SessionStart", "UserPromptSubmit", "Stop", "PreCompact"):
+for ev in ("SessionStart", "UserPromptSubmit", "Stop", "PreCompact", "PreToolUse"):
     cmd = f"python3 ~/.claude/handoff/ctxh hook {ev}"
     lst = hooks.setdefault(ev, [])
     if any("ctxh hook " + ev in h.get("command", "") for g in lst for h in g.get("hooks", [])):
         continue
-    lst.append({"hooks": [{"type": "command", "command": cmd, "timeout": 60}]})
+    g = {"hooks": [{"type": "command", "command": cmd, "timeout": 60}]}
+    if ev == "PreToolUse":
+        g = {"matcher": "Agent|Task|Bash", **g}
+    lst.append(g)
 tmp = p + ".tmp"
 with open(tmp, "w") as f:
     json.dump(d, f, ensure_ascii=False, indent=2)
