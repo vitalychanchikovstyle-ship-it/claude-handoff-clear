@@ -14,7 +14,8 @@ from pathlib import Path
 
 HOME = Path.home()
 CTXH_DIR = HOME / ".claude" / "handoff"
-STORAGE = HOME / ".bb" / "thread-storage"
+# на подключённых машинах bb хранит данные не в ~/.bb — берём путь из окружения треда
+STORAGE = Path(os.environ.get("BB_DATA_DIR") or HOME / ".bb") / "thread-storage"
 RULES = str(CTXH_DIR / "handoff-rules.md")
 THRESHOLD = float(os.environ.get("CTXH_THRESHOLD", "0.15"))
 INSERT_MAX = 9000
@@ -24,7 +25,7 @@ SECTIONS = ["## Цель и рамки", "## Состояние", "## Дальн
 MODE_RE = re.compile(r"Режим:\s*(continue|await-user|finished)\b")
 
 TID = os.environ.get("BB_THREAD_ID", "")
-TDIR = STORAGE / TID if TID else None
+TDIR = (Path(os.environ["BB_THREAD_STORAGE"]) if os.environ.get("BB_THREAD_STORAGE") else STORAGE / TID) if TID else None
 
 
 # ---------- утилиты ----------

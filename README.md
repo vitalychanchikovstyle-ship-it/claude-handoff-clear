@@ -33,15 +33,19 @@
 
 ## Установка
 
+Для текущего пользователя (все треды Claude Code этого пользователя на этой машине):
+
 ```bash
-mkdir -p ~/.claude/handoff
-cp ctxh handoff-rules.md ~/.claude/handoff/
-chmod +x ~/.claude/handoff/ctxh
+curl -fsSL https://raw.githubusercontent.com/vitalychanchikovstyle-ship-it/claude-handoff-clear/main/install.sh | bash
 ```
 
-Добавьте хуки из `hooks.example.json` в `~/.claude/settings.json` (все треды) или в `.claude/settings.json` папки проекта (только этот проект). Если в настройках уже есть раздел `hooks` — добавьте четыре записи к существующим, а не заменяйте его.
+или из клона: `bash install.sh`. Скрипт кладёт `ctxh` и `handoff-rules.md` в `~/.claude/handoff/` и добавляет четыре хука в `~/.claude/settings.json`, сохранив прежние настройки (копия — `settings.json.bak-ctxh-<время>`). Повторный запуск обновляет файлы и не задваивает хуки.
 
-Совет: сначала включите в папке одного тестового треда с низким порогом (`CTXH_THRESHOLD=0.03`) и посмотрите, как проходит цикл.
+**Важно: хуки действуют только для того пользователя и той машины, где установлены.** Если bb запускает треды на нескольких машинах (`bb machine list`) или под разными пользователями, установите на каждой — например, `bb terminal run --machine <имя> -- bash -lc 'curl -fsSL …/install.sh | bash'`. Проверить, где работает тред: `bb terminal run --environment <id среды> -- bash -lc 'echo $USER@$(hostname)'`.
+
+Вручную: скопируйте `ctxh` и `handoff-rules.md` в `~/.claude/handoff/` и добавьте хуки из `hooks.example.json`.
+
+Совет: сначала проверьте на одном тестовом треде с низким порогом (`CTXH_THRESHOLD=0.03`).
 
 ## Управление
 
@@ -53,12 +57,12 @@ chmod +x ~/.claude/handoff/ctxh
 | Модель сама просит сброс | `python3 ~/.claude/handoff/ctxh request <причина>` (например, `task-done`) |
 | Выключить везде | создать файл `~/.claude/handoff/OFF` |
 | Выключить для проектов bb | ID проектов через пробел в `~/.claude/handoff/off-projects` |
-| Выключить для треда | файл `~/.bb/thread-storage/<id треда>/handoff.off` |
+| Выключить для треда | файл `handoff.off` в папке данных треда (см. ниже) |
 | Состояние треда | `python3 ~/.claude/handoff/ctxh status` (внутри треда) |
 
 ## Где что лежит (для каждого треда)
 
-`~/.bb/thread-storage/<id треда>/`:
+Папка данных треда — `$BB_THREAD_STORAGE` (на основной машине обычно `~/.bb/thread-storage/<id треда>/`, на подключённых — `~/.bb-machines/<сервер>/thread-storage/<id треда>/`):
 - `HANDOFF.md` — рабочий handoff;
 - `handoff-archive/` — копии handoff по сессиям;
 - `transcripts/` — архивы журналов (`*.jsonl.zst`), `ARCHIVE_LOG.md`, `SHA256SUMS`;
@@ -69,7 +73,8 @@ chmod +x ~/.claude/handoff/ctxh
 
 - `ctxh` — скрипт (хуки, фоновый исполнитель, команды `request` и `status`).
 - `handoff-rules.md` — правила, по которым модель пишет handoff: разделы, чек-лист, самопроверка, старт по handoff. Можно править под себя; код проверяет только обязательные разделы и строку режима.
-- `hooks.example.json` — пример подключения хуков.
+- `install.sh` — установка для текущего пользователя.
+- `hooks.example.json` — пример подключения хуков вручную.
 
 ## Ограничения
 
