@@ -8,13 +8,13 @@ RAW="https://raw.githubusercontent.com/vitalychanchikovstyle-ship-it/claude-hand
 DST="$HOME/.claude/handoff"
 mkdir -p "$DST"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
-for f in ctxh ctxl handoff-rules.md; do
+for f in ctxh ctxl ctxc handoff-rules.md; do
   if [ -n "$SRC" ] && [ -f "$SRC/$f" ]; then cp "$SRC/$f" "$DST/$f.new"
   else curl -fsSL "$RAW/$f" -o "$DST/$f.new"; fi
   mv -f "$DST/$f.new" "$DST/$f"
 done
-chmod 700 "$DST/ctxh" "$DST/ctxl"
-python3 -m py_compile "$DST/ctxh" "$DST/ctxl" && rm -rf "$DST/__pycache__"
+chmod 700 "$DST/ctxh" "$DST/ctxl" "$DST/ctxc"
+python3 -m py_compile "$DST/ctxh" "$DST/ctxl" "$DST/ctxc" && rm -rf "$DST/__pycache__"
 python3 - "$HOME/.claude/settings.json" <<'EOF'
 import json, os, sys, time, shutil
 p = sys.argv[1]

@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""ctxc — handoff + очистка контекста для тредов Codex в bb (внешний наблюдатель).
+
+У Codex нет хуков, поэтому схему ведёт отдельный процесс через bb CLI. Достаточно
+одного на всю установку bb (на машине с bb-сервером): clear и tell работают на любой машине.
+Запуск раз в 2 минуты (cron):  */2 * * * * python3 ~/.claude/handoff/ctxc run
+Цикл треда: простаивает и контекст ≥ порога → tell «напиши handoff ответом» → ответ
+проверяется (те же разделы и строка режима, что у ctxh) → копия в архив → clear →
+tell с текстом handoff. Если после запроса в тред написал кто-то ещё — отмена.
+Две неудачные проверки подряд → тред пропускается, пока контекст не опустится ниже порога.
+Выключатели: ~/.claude/handoff/OFF, off-projects (id проектов), codex-off (id тредов).
+Отладка: CTXC_ONLY=<id треда> — только этот тред; CTXC_THRESHOLD=0.4 — порог.
+"""
+import fcntl, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+DIR = Path.home() / ".claude" / "handoff"
+STATE = DIR / "codex-state.json"
+ARCH = DIR / "codex-archive"
+THRESHOLD = float(os.environ.get("CTXC_THRESHOLD", "0.40"))
+ONLY = os.environ.get("CTXC_ONLY", "")
+SECTIONS = ["## Цель и рамки", "## Состояние", "## Дальнейшие действия", "## Прочитать при старте"]
+MODE_RE = re.compile(r"Режим:\s*(continue|await-user|finished)\b")
+REQ_WAIT = 3600  # ответа на запрос нет час — отмена
+
+
+def log(msg):
+    with open(DIR / "codex-ops.log", "a", encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}  {msg}\n")
+
+
+def bb(*args, timeout=30):
+    try:
+        r = subprocess.run([os.environ.get("BB_CLI") or "bb", *args], capture_output=True, text=True,
+                           timeout=timeout)
+        return r.returncode, r.stdout
+    except Exception:
+        return None, ""
+
+
+def bbj(*args):
+    rc, out = bb(*args, "--json")
+    try:
+        return json.loads(out) if rc == 0 else None
+    except Exception:
+        return None
+
+
+def errors(text):
+    e = [f"нет раздела «{s}»" for s in SECTIONS if not re.search(r"^" + re.escape(s), text, re.M)]
+    if not MODE_RE.search(text):
+        e.append("нет строки «Режим: continue|await-user|finished»")
+    return e
+
+
+ASK = ("[handoff] Контекст треда {pct} % — пора сбросить. Напиши handoff своим ответом (без инструментов, "
+       "только текст handoff): разделы «## Цель и рамки», «## Состояние», «## Дальнейшие действия», "
+       "«## Прочитать при старте» и строка «Режим: continue|await-user|finished». Пиши так, чтобы новая сессия "
+       "без памяти продолжила работу: что сделано и проверено, что дальше, какие файлы прочитать, что нельзя "
+       "повторять. Больше ничего не делай — очистку и вставку handoff выполнит код.")
+
+
+def last_seq(tid):
+    ev = bbj("thread", "log", tid, "--limit", "1000")
+    return max((e["seq"] for e in ev), default=0) if ev else None
+
+
+def events_after(tid, seq):
+    return bbj("thread", "log", tid, "--after-seq", str(seq), "--limit", "1000") or []
+
+
+def step(tid, t, st):
+    s = st.get(tid, {"state": "NONE"})
+    show = bbj("thread", "show", tid) or {}
+    th = show.get("thread", {})
+    busy = (th.get("status") != "idle" or th.get("activeBackgroundAgentCount") or th.get("queuedMessageCount"))
+    if busy:
+        return s
+    u = (bbj("thread", "context", tid) or {}).get("usage") or {}
+    used, win = u.get("usedTokens"), u.get("modelContextWindow")
+    ratio = used / win if isinstance(used, int) and isinstance(win, int) and win else None
+    if s["state"] == "SKIP":
+        return {"state": "NONE"} if ratio is not None and ratio < THRESHOLD else s
+    if s["state"] == "NONE":
+        if ratio is None or ratio < THRESHOLD:
+            return s
+        seq = last_seq(tid)
+        if seq is None:
+            return s
+        pct = round(100 * ratio)
+        if bb("thread", "tell", tid, ASK.format(pct=pct))[0] != 0:
+            log(f"{tid} tell-запрос не прошёл")
+            return s
+        log(f"{tid} REQUESTED {used} ток. ({pct} %)")
+        return {"state": "REQUESTED", "seq": seq, "t": time.time(), "checks": 0, "tokens": used, "pct": pct}
+    # REQUESTED: тред простаивает — ход по запросу закончен
+    ev = events_after(tid, s["seq"])
+    reqs = [e for e in ev if e["type"] == "client/turn/requested"]
+    if any(e["type"] == "system/operation" and (e.get("data") or {}).get("operation") == "context_clear"
+           for e in ev) or len(reqs) > 1 + s["checks"]:
+        log(f"{tid} отмена: после запроса было другое сообщение или очистка")
+        return {"state": "NONE"}
+    after = [e for e in ev if reqs and e["seq"] > reqs[-1]["seq"]]
+    if not any(e["type"] == "turn/completed" for e in after):
+        if time.time() - s["t"] > REQ_WAIT:
+            log(f"{tid} отмена: нет ответа на запрос")
+            return {"state": "NONE"}
+        return s
+    msgs = [e["data"]["item"].get("text", "") for e in after if e["type"] == "item/completed"
+            and (e.get("data") or {}).get("item", {}).get("type") == "agentMessage"]
+    text = (msgs[-1] if msgs else "").strip()
+    errs = errors(text) if text else ["ответ пуст"]
+    if errs:
+        s["checks"] += 1
+        if s["checks"] >= 2:
+            log(f"{tid} отмена: handoff дважды не прошёл проверку ({'; '.join(errs)}) — пропуск до сброса контекста")
+            bb("thread", "tell", tid, f"[handoff] Сброс отменён: handoff не прошёл проверку ({'; '.join(errs)}). "
+               "Сообщи пользователю одной строкой и закончи ход.")
+            return {"state": "SKIP"}
+        log(f"{tid} проверка не прошла: {'; '.join(errs)}")
+        bb("thread", "tell", tid, f"[handoff] Handoff не прошёл проверку: {'; '.join(errs)}. Напиши его ответом "
+           "заново целиком, больше ничего не делай.")
+        return s
+    d = ARCH / tid
+    d.mkdir(parents=True, exist_ok=True)
+    n = len(list(d.glob("*_session-*.md"))) + 1
+    copy = d / f"{time.strftime('%Y-%m-%d', time.gmtime())}_session-{n:03d}.md"
+    copy.write_text(text + "\n", encoding="utf-8")
+    copy.chmod(0o400)
+    rc, out = bb("thread", "clear", tid, "--json")
+    if rc != 0:
+        log(f"{tid} clear не прошёл (rc={rc}, {out.strip()[:200]}) — не повторяю")
+        bb("thread", "tell", tid, "[handoff] Очистка контекста не прошла — продолжай как есть.")
+        return {"state": "SKIP"}
+    mode = MODE_RE.search(text).group(1)
+    nxt = {"continue": "Продолжай по нему.",
+           "await-user": "Режим await-user: одной строкой напомни пользователю, чего ждёшь, и закончи ход.",
+           "finished": "Режим finished: одной строкой доложи итог и закончи ход."}[mode]
+    bb("thread", "tell", tid, f"[handoff] Контекст очищен (порог, {s['tokens']} ток., {s['pct']} %). "
+       f"Ниже handoff предыдущей сессии (копия: {copy} на машине bb-сервера). {nxt}\n\n{text}")
+    log(f"{tid} CLEARED {s['tokens']} ток. ({s['pct']} %), {copy.name}")
+    return {"state": "NONE"}
+
+
+def run():
+    if (DIR / "OFF").exists():
+        return
+    lf = open(DIR / "codex.lock", "w")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+    off_p = set((DIR / "off-projects").read_text().split()) if (DIR / "off-projects").exists() else set()
+    off_t = set((DIR / "codex-off").read_text().split()) if (DIR / "codex-off").exists() else set()
+    try:
+        st = json.loads(STATE.read_text())
+    except Exception:
+        st = {}
+    threads = bbj("thread", "list", "--limit", "500") or []
+    new = dict(st) if ONLY else {}
+    for t in threads:
+        tid = t.get("id")
+        if (t.get("providerId") != "codex" or t.get("archivedAt") or tid in off_t
+                or t.get("projectId") in off_p or (ONLY and tid != ONLY)):
+            continue
+        try:
+            new[tid] = step(tid, t, st)
+        except Exception as e:
+            log(f"{tid} ОШИБКА {type(e).__name__}: {e}")
+            new[tid] = st.get(tid, {"state": "NONE"})
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(new, ensure_ascii=False, indent=1))
+    os.replace(tmp, STATE)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["run"]:
+        DIR.mkdir(parents=True, exist_ok=True)
+        run()
+    else:
+        print(__doc__)
