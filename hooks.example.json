@@ -1,9 +1,99 @@
 {
   "hooks": {
-    "SessionStart":     [{"hooks": [{"type": "command", "command": "python3 ~/.claude/handoff/ctxh hook SessionStart", "timeout": 60}]}],
-    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 ~/.claude/handoff/ctxh hook UserPromptSubmit", "timeout": 60}]}],
-    "Stop":             [{"hooks": [{"type": "command", "command": "python3 ~/.claude/handoff/ctxh hook Stop", "timeout": 60}]}],
-    "PreCompact":       [{"hooks": [{"type": "command", "command": "python3 ~/.claude/handoff/ctxh hook PreCompact", "timeout": 60}]}],
-    "PreToolUse":       [{"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "python3 ~/.claude/handoff/ctxh hook PreToolUse", "timeout": 60}]}]
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/handoff/ctxh hook SessionStart",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/handoff/ctxh hook UserPromptSubmit",
+            "timeout": 60
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/handoff/ctxl hook UserPromptSubmit",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/handoff/ctxh hook Stop",
+            "timeout": 60
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/handoff/ctxl hook Stop",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/handoff/ctxh hook PreCompact",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Agent|Task|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/handoff/ctxh hook PreToolUse",
+            "timeout": 60
+          }
+        ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/handoff/ctxl hook PreToolUse",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/handoff/ctxl hook PostToolUse",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
   }
 }

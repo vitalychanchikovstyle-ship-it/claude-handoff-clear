@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""ctxl — контроль лимитов подписки Claude в тредах bb.
+
+Вызовы:
+  ctxl hook <UserPromptSubmit|PostToolUse|PreToolUse|Stop>   (вход хука — stdin JSON)
+  ctxl status    уровни и строка для текущего треда (для отладки)
+  ctxl refresh   обновить кэш лимитов (запускается из хука в фоне)
+Без BB_THREAD_ID в окружении сразу выходит с кодом 0.
+
+Своя подписка — аккаунт Claude Code машины, где идёт тред. Роль задаётся в
+~/.claude/handoff/limits.json: {"role": "shared"} (по умолчанию: подписку делят
+несколько тредов, оставлять запас) или {"role": "dedicated"} (подписка только
+под одного хозяина, выбирать по максимуму).
+Подопечные — машины дочерних тредов (не своя машина); их подписки считаются выделенными.
+
+Уровни (общая): окно 5 ч — потолок 20 % × номер часа окна, красный ≥ 90 %;
+неделя — запас 5 п. к темпу (жёлтый — запас меньше, красный — выше темпа).
+Выделенная: пока неделя отстаёт от темпа — окно грузить вплотную (красный ≥ 95 %);
+неделя красная, только если обогнала темп.
+Ходы пользователя не блокируются — модель только видит строку. В автономных ходах
+(сообщения других тредов, автоматизации, системные) жёлтый запрещает субагентов
+на общей подписке, красный — пауза с автопродолжением (фоновый будильник: `bb thread tell`).
+Выключатели: ~/.claude/handoff/limits.off, <папка треда>/limits.off.
+"""
+import json, os, re, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+CDIR = HOME / ".claude" / "handoff"
+TID = os.environ.get("BB_THREAD_ID", "")
+TDIR = (Path(os.environ["BB_THREAD_STORAGE"]) if os.environ.get("BB_THREAD_STORAGE")
+        else Path(os.environ.get("BB_DATA_DIR") or HOME / ".bb") / "thread-storage" / TID)
+CACHE_S = 120         # данные лимитов (обновляются в фоне)
+TOPO_S = 600          # своя машина и подопечные
+LINE_EVERY = 3600     # строка модели не реже раза в час
+AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|handoff\]|лимиты\])")
+NAMES = ["зелёный", "жёлтый", "красный"]
+
+
+def bb(*args, timeout=20):
+    exe = os.environ.get("BB_CLI") or "bb"
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except Exception:
+        return None, ""
+
+
+def load(name, default):
+    try:
+        return json.loads((TDIR / name).read_text())
+    except Exception:
+        return default
+
+
+def save(name, d):
+    TDIR.mkdir(parents=True, exist_ok=True)
+    tmp = TDIR / f"{name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(d, ensure_ascii=False))
+    os.replace(tmp, TDIR / name)
+
+
+def hm(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%H:%M")
+
+
+def ts(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+
+
+def role():
+    try:
+        return json.loads((CDIR / "limits.json").read_text()).get("role", "shared")
+    except Exception:
+        return "shared"
+
+
+# ---------- данные ----------
+def topology(cache):
+    t = cache.get("topo")
+    if t and time.time() - t["t"] < TOPO_S:
+        return t
+    own = None
+    rc, out = bb("environment", "show", os.environ.get("BB_ENVIRONMENT_ID", ""), "--json")
+    try:
+        d = json.loads(out)
+        own = d.get("environment", d).get("hostId")
+    except Exception:
+        pass
+    subs = []
+    rc, out = bb("thread", "list", "--parent-thread", TID, "--json")
+    try:
+        hosts = {c.get("environmentHostId") for c in json.loads(out)} - {None, own}
+        rc, out = bb("machine", "list", "--json")
+        ms = json.loads(out)
+        ms = ms.get("machines", ms) if isinstance(ms, dict) else ms
+        names = {m.get("id"): m.get("name") for m in ms}
+        subs = sorted([h, names.get(h, h)] for h in hosts)
+    except Exception:
+        pass
+    t = {"t": time.time(), "own": own, "subs": subs}
+    cache["topo"] = t
+    return t
+
+
+def usage(cache, host):
+    u = cache.setdefault("usage", {}).get(host or "-")
+    args = ["settings", "usage", "--json"] + (["--machine", host] if host else [])
+    rc, out = bb(*args, timeout=30)
+    v = None
+    try:
+        c = json.loads(out)["claude-code"]
+        w = {x["kind"]: x for x in c.get("windows", []) if not x.get("model")}
+        if c.get("status") == "ok" and "five-hour" in w and "weekly" in w:
+            v = {"email": c.get("accountEmail") or "?",
+                 "five": [w["five-hour"]["usedPercent"], ts(w["five-hour"]["resetsAt"])],
+                 "week": [w["weekly"]["usedPercent"], ts(w["weekly"]["resetsAt"])]}
+    except Exception:
+        pass
+    cache["usage"][host or "-"] = {"t": time.time(), "v": v}
+    return v
+
+
+def judge(u, rl, now):
+    """Уровень 0/1/2 и пояснения по подписке."""
+    f_used, f_reset = u["five"]
+    w_used, w_reset = u["week"]
+    hour = min(5, max(1, int((now - (f_reset - 5 * 3600)) // 3600) + 1))
+    ceil = 20 * hour
+    pace = max(0.0, min(100.0, (now - (w_reset - 7 * 86400)) / (7 * 86400) * 100))
+    reserve = 0 if rl == "dedicated" else 5
+    catchup = rl == "dedicated" and w_used < pace
+    red_f = 95 if rl == "dedicated" else 90
+    if f_used >= red_f:
+        fl = 2
+    elif f_used > ceil and not catchup:
+        fl = 1
+    else:
+        fl = 0
+    if w_used < 10 or w_used <= pace - reserve:
+        wl = 0
+    elif w_used <= pace:
+        wl = 1
+    else:
+        wl = 2
+    resume = now
+    if fl == 2:
+        resume = max(resume, f_reset)
+    if wl == 2:
+        resume = max(resume, w_reset - 7 * 86400 + (w_used + reserve) / 100 * 7 * 86400)
+    return {"level": max(fl, wl), "hour": hour, "ceil": ceil, "pace": pace, "catchup": catchup,
+            "f_used": f_used, "f_reset": f_reset, "w_used": w_used, "w_reset": w_reset,
+            "resume": resume + 60}
+
+
+def refresh():
+    """Обновить кэш (вызывается отдельным процессом, чтобы хук не ждал bb)."""
+    cache = load("limits-cache.json", {})
+    topo = topology(cache)
+    usage(cache, topo.get("own"))
+    for h, _ in topo.get("subs", []):
+        usage(cache, h)
+    save("limits-cache.json", cache)
+
+
+def snapshot():
+    cache = load("limits-cache.json", {})
+    if "topo" not in cache:
+        refresh()
+        cache = load("limits-cache.json", {})
+    elif time.time() - cache.get("refresh_t", 0) >= CACHE_S:
+        cache["refresh_t"] = time.time()
+        save("limits-cache.json", cache)
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "refresh"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    topo = cache.get("topo", {})
+    now = time.time()
+    rl = role()
+    own_u = (cache.get("usage", {}).get(topo.get("own") or "-") or {}).get("v")
+    subs = []
+    for h, name in topo.get("subs", []):
+        su = (cache.get("usage", {}).get(h) or {}).get("v")
+        if su:
+            subs.append((name, su, judge(su, "dedicated", now)))
+    own = judge(own_u, rl, now) if own_u else None
+    return {"role": rl, "own_u": own_u, "own": own, "subs": subs}
+
+
+def line(s, auto):
+    if not s["own"]:
+        return None
+    o, u = s["own"], s["own_u"]
+    rl = "общая" if s["role"] == "shared" else "выделенная"
+    win = (f"окно 5 ч {o['f_used']} %, " + ("неделя отстаёт — окна грузить вплотную до 95 %"
+           if o["catchup"] else f"потолок часа {o['ceil']} % (час {o['hour']} из 5)")
+           + f", сброс {hm(o['f_reset'])}")
+    txt = (f"[лимиты {hm(time.time())} UTC] Своя подписка ({u['email']}, {rl}): {win}; неделя {o['w_used']} % "
+           f"при темпе {o['pace']:.0f} %. Уровень: {NAMES[o['level']]}.")
+    if s["subs"]:
+        parts = [f"{n} ({su['email']}): окно {j['f_used']} %, неделя {j['w_used']} % при темпе {j['pace']:.0f} %"
+                 f" — {NAMES[j['level']]}" for n, su, j in s["subs"]]
+        txt += (" Подопечные: " + "; ".join(parts) + ". Параллельную и тяжёлую работу отдавай сначала "
+                "подопечным — туда, где больше запаса; свою подписку трать в последнюю очередь.")
+    if o["level"] == 1:
+        txt += (" Жёлтый: в автономной работе субагентов на своей подписке не запускать." if s["role"] == "shared"
+                else " Жёлтый: работай ровнее, не опережай темп.")
+    elif o["level"] == 2:
+        txt += (f" Красный: доведи текущий шаг и закончи ход строкой «пауза до {hm(o['resume'])} UTC» — "
+                "продолжение придёт само." if auto else
+                " Красный: ход пользователя не прерывай, но один раз предупреди его о лимите до тяжёлой работы.")
+    return txt
+
+
+# ---------- хуки ----------
+def maybe_line(ev, inp, force=False):
+    st = load("limits-state.json", {})
+    s = snapshot()
+    if not s["own"]:
+        return
+    lvl, sid, now = s["own"]["level"], inp.get("session_id", ""), time.time()
+    auto = st.get("auto", False)
+    due = (force or now - st.get("line_t", 0) >= LINE_EVERY or lvl != st.get("level")
+           or sid != st.get("session") or (lvl == 2 and auto != st.get("line_auto"))
+           or (auto and lvl == 2 and not st.get("red_told")))
+    if not due:
+        return
+    txt = line(s, auto)
+    if txt:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": ev, "additionalContext": txt}}, ensure_ascii=False))
+        st.update(line_t=now, level=lvl, session=sid, red_told=(auto and lvl == 2), line_auto=auto)
+        save("limits-state.json", st)
+
+
+def hook_prompt(inp):
+    st = load("limits-state.json", {})
+    st["auto"] = bool(AUTO_RE.match(inp.get("prompt") or ""))
+    st["red_told"] = False
+    save("limits-state.json", st)
+    maybe_line("UserPromptSubmit", inp)
+
+
+def hook_pretool(inp):
+    if inp.get("tool_name") not in ("Agent", "Task"):
+        return
+    st = load("limits-state.json", {})
+    if not st.get("auto"):
+        return
+    s = snapshot()
+    o = s["own"]
+    if not o or o["level"] == 0 or (s["role"] == "dedicated" and o["level"] < 2):
+        return
+    where = ("Запусти работу у подопечных: " + ", ".join(n for n, _, j in s["subs"] if j["level"] < 2) + "."
+             if any(j["level"] < 2 for _, _, j in s["subs"]) else "Отложи её или сделай сам без субагента.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+          "permissionDecisionReason": f"[лимиты] Своя подписка — {NAMES[o['level']]} уровень, в автономной "
+          f"работе субагенты на ней не запускаются. {where}"}}, ensure_ascii=False))
+
+
+def hook_stop(inp):
+    st = load("limits-state.json", {})
+    if not st.get("auto"):
+        return
+    s = snapshot()
+    o = s["own"]
+    if not o or o["level"] < 2 or st.get("wake_at", 0) > time.time():
+        return
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(o["resume"]))],
+                     start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+    st["wake_at"] = o["resume"]
+    save("limits-state.json", st)
+
+
+def wake(at):
+    """Будильник: дождаться времени и разбудить тред (автоматизацию из хода автоматизации создать нельзя)."""
+    time.sleep(max(0, at - time.time()))
+    st = load("limits-state.json", {})
+    if int(st.get("wake_at", 0)) != at:
+        return
+    bb("thread", "tell", TID, "[лимиты] Лимит восстановился — продолжай работу с того места, где остановился.",
+       timeout=30)
+
+
+def main():
+    a = sys.argv[1:]
+    if not TID or (CDIR / "limits.off").exists() or (TDIR / "limits.off").exists():
+        return
+    if a[:1] == ["wake"] and len(a) > 1:
+        return wake(int(a[1]))
+    if a[:1] == ["refresh"]:
+        return refresh()
+    if a[:1] == ["status"]:
+        s = snapshot()
+        print(json.dumps({k: v for k, v in s.items()}, ensure_ascii=False, indent=1, default=str))
+        print(line(s, True))
+        return
+    if a[:1] != ["hook"] or len(a) < 2:
+        print(__doc__)
+        return
+    try:
+        inp = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        inp = {}
+    {"UserPromptSubmit": hook_prompt, "PostToolUse": lambda i: maybe_line("PostToolUse", i),
+     "PreToolUse": hook_pretool, "Stop": hook_stop}.get(a[1], lambda i: None)(inp)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # хук никогда не ломает ход
+        try:
+            with open(TDIR / "ops.log", "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}  ОШИБКА ctxl {sys.argv[1:3]}: "
+                        f"{type(e).__name__}: {e}\n")
+        except Exception:
+            pass
+    sys.exit(0)

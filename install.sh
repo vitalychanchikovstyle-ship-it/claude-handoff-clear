@@ -8,13 +8,13 @@ RAW="https://raw.githubusercontent.com/vitalychanchikovstyle-ship-it/claude-hand
 DST="$HOME/.claude/handoff"
 mkdir -p "$DST"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
-for f in ctxh handoff-rules.md; do
+for f in ctxh ctxl handoff-rules.md; do
   if [ -n "$SRC" ] && [ -f "$SRC/$f" ]; then cp "$SRC/$f" "$DST/$f.new"
   else curl -fsSL "$RAW/$f" -o "$DST/$f.new"; fi
   mv -f "$DST/$f.new" "$DST/$f"
 done
-chmod 700 "$DST/ctxh"
-python3 -m py_compile "$DST/ctxh" && rm -rf "$DST/__pycache__"
+chmod 700 "$DST/ctxh" "$DST/ctxl"
+python3 -m py_compile "$DST/ctxh" "$DST/ctxl" && rm -rf "$DST/__pycache__"
 python3 - "$HOME/.claude/settings.json" <<'EOF'
 import json, os, sys, time, shutil
 p = sys.argv[1]
@@ -33,10 +33,20 @@ for ev in ("SessionStart", "UserPromptSubmit", "Stop", "PreCompact", "PreToolUse
     if ev == "PreToolUse":
         g = {"matcher": "Agent|Task|Bash", **g}
     lst.append(g)
+# ctxl — контроль лимитов подписки
+for ev, matcher in (("UserPromptSubmit", None), ("PostToolUse", None), ("PreToolUse", "Agent|Task"), ("Stop", None)):
+    cmd = f"python3 ~/.claude/handoff/ctxl hook {ev}"
+    lst = hooks.setdefault(ev, [])
+    if any("ctxl hook " + ev in h.get("command", "") for g in lst for h in g.get("hooks", [])):
+        continue
+    g = {"hooks": [{"type": "command", "command": cmd, "timeout": 60}]}
+    if matcher:
+        g = {"matcher": matcher, **g}
+    lst.append(g)
 tmp = p + ".tmp"
 with open(tmp, "w") as f:
     json.dump(d, f, ensure_ascii=False, indent=2)
 os.replace(tmp, p)
-print("ctxh установлен:", os.path.expanduser("~/.claude/handoff"), "; хуки в", p)
+print("ctxh и ctxl установлены:", os.path.expanduser("~/.claude/handoff"), "; хуки в", p)
 EOF
 command -v zstd >/dev/null || echo "Внимание: нет zstd — архив журнала не будет создаваться (sudo apt install zstd)"
