@@ -13,7 +13,8 @@
 под одного хозяина, выбирать по максимуму).
 Подопечные — машины дочерних тредов (не своя машина); их подписки считаются выделенными.
 
-Уровни (общая): окно 5 ч — потолок 20 % × номер часа окна, красный ≥ 90 %;
+Уровни (общая): окно 5 ч — потолок 20 % × номер часа окна (жёлтый выше него), красный — выше
+потолка больше чем на 10 п. (пауза, пока время не уйдёт вперёд расхода на 5 п.: 20 %/ч) или ≥ 90 % (до сброса);
 неделя — запас 5 п. к темпу (жёлтый — запас меньше, красный — выше темпа).
 Выделенная: пока неделя отстаёт от темпа — окно грузить вплотную (красный ≥ 95 %);
 неделя красная, только если обогнала темп.
@@ -36,6 +37,8 @@ TOPO_S = 600          # своя машина и подопечные
 LINE_EVERY = 3600     # строка модели не реже раза в час
 AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|handoff\]|лимиты\])")
 NAMES = ["зелёный", "жёлтый", "красный"]
+AHEAD = 10            # окно 5 ч: красный, если расход выше потолка часа больше чем на AHEAD п.
+SLACK = 5             # продолжение, когда темп времени (20 %/ч) обгонит расход на SLACK п.
 
 
 def bb(*args, timeout=20):
@@ -132,7 +135,7 @@ def judge(u, rl, now):
     reserve = 0 if rl == "dedicated" else 5
     catchup = rl == "dedicated" and w_used < pace
     red_f = 95 if rl == "dedicated" else 90
-    if f_used >= red_f:
+    if f_used >= red_f or (f_used > ceil + AHEAD and not catchup):
         fl = 2
     elif f_used > ceil and not catchup:
         fl = 1
@@ -146,7 +149,10 @@ def judge(u, rl, now):
         wl = 2
     resume = now
     if fl == 2:
-        resume = max(resume, f_reset)
+        # окно ≥ red_f — ждать сброса; обогнали темп — ждать, пока время уйдёт вперёд расхода на запас
+        f_start = f_reset - 5 * 3600
+        resume = max(resume, f_reset if f_used >= red_f else
+                     min(f_reset, f_start + (f_used + SLACK) / 20 * 3600))
     if wl == 2:
         resume = max(resume, w_reset - 7 * 86400 + (w_used + reserve) / 100 * 7 * 86400)
     return {"level": max(fl, wl), "hour": hour, "ceil": ceil, "pace": pace, "catchup": catchup,
