@@ -96,7 +96,10 @@ def switched_off():
 
 def context_usage(sid):
     """(tokens, window) из bb thread context; None, если значения нет или оно от другой сессии."""
-    rc, out, _ = bb("thread", "context", TID, "--json")
+    rc, out, err = bb("thread", "context", TID, "--json")
+    if rc != 0:
+        oplog(f"bb thread context не ответил (rc={rc}, {(err or out).strip()[:120]}) — порог не проверен")
+        return None
     try:
         u = json.loads(out)["usage"]
         snap_sid = (u.get("snapshot") or {}).get("providerSessionId")

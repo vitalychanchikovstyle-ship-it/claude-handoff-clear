@@ -122,6 +122,13 @@ def usage(cache, host):
                  "week": [w["weekly"]["usedPercent"], ts(w["weekly"]["resetsAt"])]}
     except Exception:
         pass
+    if v is None:
+        try:
+            with open(TDIR / "ops.log", "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}  ctxl: bb settings usage "
+                        f"{host or 'своя'} не ответил (rc={rc}, {out.strip()[:120]})\n")
+        except Exception:
+            pass
     cache["usage"][host or "-"] = {"t": time.time(), "v": v}
     return v
 
