@@ -274,12 +274,27 @@ def hook_prompt(inp):
                       "additionalContext": ask_handoff("пользователь")}})
 
 
+MEMORY_RULE = """[память треда] Записывай сразу, в том же ходе, до ответа — не перед сбросом: после сброса контекста \
+следующая сессия видит только файлы и handoff, архив переписки она не читает.
+- решение пользователя (дата, его слова кратко), отвергнутый вариант и почему, урок → DECISIONS.md (только дописывать);
+- где мы: цель, стадия, следующий шаг, чего ждём от пользователя → STATE.md (коротко, переписывать);
+- проработка (проект, критерии приёмки, КП, план) → свой документ по теме с пометками [решено] / [предложение] / \
+[предположение]; в STATE.md ссылка на него;
+- факт об окружении или доступах → CLAUDE.md проекта или память, с источником и датой;
+- что сделать потом и когда → STATE.md «Дальше» с датой.
+Где лежат эти файлы — по CLAUDE.md проекта; если там не сказано — в папке треда {tdir}. Handoff ссылается на файлы, \
+а не пересказывает их. Если в ходе что-то записал — последняя строка ответа «записано: … → файл»."""
+
+
 def hook_session_start(inp):
     src = inp.get("source")
     with Op() as op:
         d = op.d
         d["last_session"] = inp.get("session_id", "")
+        rule = MEMORY_RULE.format(tdir=TDIR) if src == "startup" else ""
         if src != "startup" or d["state"] not in ("CLEARING", "CLEARED"):
+            if rule:
+                emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": rule}})
             return
         copy = Path(d.get("copy", ""))
         try:
@@ -291,7 +306,7 @@ def hook_session_start(inp):
             ctx = head + f"Ниже handoff предыдущей сессии (копия: {copy}). Продолжай по нему.\n\n" + text
         else:
             ctx = head + f"Первым действием прочитай {copy} и продолжай по нему."
-        emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
+        emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": rule + "\n\n" + ctx}})
         oplog(f"SessionStart: handoff вставлен ({'текст' if text is not None and len(text) <= INSERT_MAX else 'ссылка'}, {len(text or '')} симв.), было {d['state']} → NONE")
         op.reset()
         d.pop("fails", None)
