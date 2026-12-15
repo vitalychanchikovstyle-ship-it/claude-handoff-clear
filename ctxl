@@ -111,29 +111,39 @@ def topology(cache):
 
 
 def usage(cache, host):
-    u = cache.setdefault("usage", {}).get(host or "-")
-    args = ["settings", "usage", "--json"] + (["--machine", host] if host else [])
-    rc, out = bb(*args, timeout=30)
+    """host=None — аккаунт этого треда (bb weekly-pace: тред может идти не на подписке своей машины)."""
+    key = host or "thread"
+    u = cache.setdefault("usage", {}).get(key)
     v = None
-    try:
-        c = json.loads(out)["claude-code"]
-        w = {x["kind"]: x for x in c.get("windows", []) if not x.get("model")}
-        if c.get("status") == "ok" and "five-hour" in w and "weekly" in w:
-            v = {"email": c.get("accountEmail") or "?",
-                 "five": [w["five-hour"]["usedPercent"], ts(w["five-hour"]["resetsAt"], 5 * 3600)],
-                 "week": [w["weekly"]["usedPercent"], ts(w["weekly"]["resetsAt"], 7 * 86400)]}
-    except Exception:
-        pass
+    if host is None:
+        rc, out = bb("weekly-pace", "show", TID, "--json", timeout=30)
+        try:
+            c = json.loads(out)
+            if c.get("status") == "ok" and c.get("fiveHour") and c.get("weekly"):
+                v = {"five": [c["fiveHour"]["usedPercent"], ts(c["fiveHour"]["resetsAt"], 5 * 3600)],
+                     "week": [c["weekly"]["usedPercent"], ts(c["weekly"]["resetsAt"], 7 * 86400)]}
+        except Exception:
+            pass
+    else:
+        rc, out = bb("settings", "usage", "--json", "--machine", host, timeout=30)
+        try:
+            c = json.loads(out)["claude-code"]
+            w = {x["kind"]: x for x in c.get("windows", []) if not x.get("model")}
+            if c.get("status") == "ok" and "five-hour" in w and "weekly" in w:
+                v = {"five": [w["five-hour"]["usedPercent"], ts(w["five-hour"]["resetsAt"], 5 * 3600)],
+                     "week": [w["weekly"]["usedPercent"], ts(w["weekly"]["resetsAt"], 7 * 86400)]}
+        except Exception:
+            pass
     if v is None:
         try:
             with open(TDIR / "ops.log", "a", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}  ctxl: bb settings usage "
-                        f"{host or 'своя'} не ответил (rc={rc}, {out.strip()[:120]})\n")
+                        f"{host or 'тред'} не ответил (rc={rc}, {out.strip()[:120]})\n")
         except Exception:
             pass
     if v is None and u and u.get("v"):
         v = u["v"]          # сбой bb — оставить прежние данные (истёкшие сбросы judge обнулит сам)
-    cache["usage"][host or "-"] = {"t": time.time(), "v": v}
+    cache["usage"][key] = {"t": time.time(), "v": v}
     return v
 
 
@@ -183,7 +193,8 @@ def refresh():
     """Обновить кэш (вызывается отдельным процессом, чтобы хук не ждал bb)."""
     cache = load("limits-cache.json", {})
     topo = topology(cache)
-    usage(cache, topo.get("own"))
+    if not usage(cache, None) and topo.get("own"):
+        usage(cache, topo.get("own"))   # запасной путь: подписка машины
     for h, _ in topo.get("subs", []):
         usage(cache, h)
     save("limits-cache.json", cache)
@@ -192,7 +203,7 @@ def refresh():
 def snapshot():
     cache = load("limits-cache.json", {})
     old = max([time.time() - (x or {}).get("t", 0) for x in cache.get("usage", {}).values()] or [1e9])
-    if "topo" not in cache or old >= STALE_S:
+    if "topo" not in cache or old >= STALE_S or "thread" not in cache.get("usage", {}):
         refresh()           # после долгого простоя — ждать свежие данные (≈0,5 с на машину), не старые
         cache = load("limits-cache.json", {})
     elif time.time() - cache.get("refresh_t", 0) >= CACHE_S:
@@ -203,7 +214,8 @@ def snapshot():
     topo = cache.get("topo", {})
     now = time.time()
     rl = role()
-    own_u = (cache.get("usage", {}).get(topo.get("own") or "-") or {}).get("v")
+    own_u = ((cache.get("usage", {}).get("thread") or {}).get("v")
+             or (cache.get("usage", {}).get(topo.get("own") or "-") or {}).get("v"))
     subs = []
     for h, name in topo.get("subs", []):
         su = (cache.get("usage", {}).get(h) or {}).get("v")
@@ -251,6 +263,8 @@ def line(s, auto):
 # ---------- хуки ----------
 def maybe_line(ev, inp, force=False):
     st = load("limits-state.json", {})
+    if inp.get("agent_id"):
+        return stop_subagent(st)
     s = snapshot()
     if not s["own"]:
         return
@@ -264,8 +278,32 @@ def maybe_line(ev, inp, force=False):
     txt = line(s, auto)
     if txt:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": ev, "additionalContext": txt}}, ensure_ascii=False))
+        if lvl != st.get("level"):
+            oplog(f"ctxl: уровень {NAMES[lvl]} (окно {s['own']['f_used']} %, потолок {s['own']['ceil']} %, "
+                  f"неделя {s['own']['w_used']} %), автономно={auto}")
         st.update(line_t=now, level=lvl, session=sid, red_told=(auto and lvl == 2), line_auto=auto)
         save("limits-state.json", st)
+
+
+def stop_subagent(st):
+    """Субагент в автономной работе на красном — остановить: красный главного треда фоновых субагентов не держит."""
+    if not st.get("auto"):
+        return
+    o = snapshot()["own"]
+    if not o or o["level"] < 2:
+        return
+    why = (f"[лимиты] Подписка красная (окно {o['f_used']} %, потолок часа {o['ceil']} %). Работа субагента "
+           f"остановлена; главный тред продолжит после {hm(o['resume'])} UTC.")
+    print(json.dumps({"continue": False, "stopReason": why, "decision": "block", "reason": why}, ensure_ascii=False))
+    oplog(f"ctxl: субагент остановлен — {why}")
+
+
+def oplog(msg):
+    try:
+        with open(TDIR / "ops.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}  {msg}\n")
+    except Exception:
+        pass
 
 
 def hook_prompt(inp):
@@ -288,6 +326,7 @@ def hook_pretool(inp):
         return
     where = ("Запусти работу у подопечных: " + ", ".join(n for n, _, j in s["subs"] if j["level"] < 2) + "."
              if any(j["level"] < 2 for _, _, j in s["subs"]) else "Отложи её или сделай сам без субагента.")
+    oplog(f"ctxl: субагент не запущен — {NAMES[o['level']]}")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
           "permissionDecisionReason": f"[лимиты] Своя подписка — {NAMES[o['level']]} уровень, в автономной "
           f"работе субагенты на ней не запускаются. {where}"}}, ensure_ascii=False))
