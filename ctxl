@@ -35,6 +35,7 @@ TDIR = (Path(os.environ["BB_THREAD_STORAGE"]) if os.environ.get("BB_THREAD_STORA
         else Path(os.environ.get("BB_DATA_DIR") or HOME / ".bb") / "thread-storage" / TID)
 CACHE_S = 120         # данные лимитов (обновляются в фоне)
 TOPO_S = 600          # своя машина и подопечные
+STALE_S = 600         # старше — обновлять сразу, а не в фоне
 LINE_EVERY = 3600     # строка модели не реже раза в час
 AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|handoff\]|лимиты\])")
 NAMES = ["зелёный", "жёлтый", "красный"]
@@ -69,8 +70,9 @@ def hm(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%H:%M")
 
 
-def ts(s):
-    return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+def ts(s, span):
+    # null — окно ещё не началось (сразу после сброса): считаем, что оно начнётся сейчас
+    return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() if s else time.time() + span
 
 
 def role():
@@ -118,8 +120,8 @@ def usage(cache, host):
         w = {x["kind"]: x for x in c.get("windows", []) if not x.get("model")}
         if c.get("status") == "ok" and "five-hour" in w and "weekly" in w:
             v = {"email": c.get("accountEmail") or "?",
-                 "five": [w["five-hour"]["usedPercent"], ts(w["five-hour"]["resetsAt"])],
-                 "week": [w["weekly"]["usedPercent"], ts(w["weekly"]["resetsAt"])]}
+                 "five": [w["five-hour"]["usedPercent"], ts(w["five-hour"]["resetsAt"], 5 * 3600)],
+                 "week": [w["weekly"]["usedPercent"], ts(w["weekly"]["resetsAt"], 7 * 86400)]}
     except Exception:
         pass
     if v is None:
@@ -129,6 +131,8 @@ def usage(cache, host):
                         f"{host or 'своя'} не ответил (rc={rc}, {out.strip()[:120]})\n")
         except Exception:
             pass
+    if v is None and u and u.get("v"):
+        v = u["v"]          # сбой bb — оставить прежние данные (истёкшие сбросы judge обнулит сам)
     cache["usage"][host or "-"] = {"t": time.time(), "v": v}
     return v
 
@@ -137,6 +141,10 @@ def judge(u, rl, now):
     """Уровень 0/1/2 и пояснения по подписке."""
     f_used, f_reset = u["five"]
     w_used, w_reset = u["week"]
+    if f_reset <= now:      # данные старше сброса: окно уже обнулилось
+        f_used, f_reset = 0, now + 5 * 3600
+    if w_reset <= now:
+        w_used, w_reset = 0, w_reset + 7 * 86400 * (1 + int((now - w_reset) // (7 * 86400)))
     f_start = f_reset - 5 * 3600
     hour = min(5, max(1, int((now - f_start) // 3600) + 1))
     # окно расходуется ровно до своего конца; если неделя сбросится раньше (последнее окно недели) —
@@ -183,8 +191,9 @@ def refresh():
 
 def snapshot():
     cache = load("limits-cache.json", {})
-    if "topo" not in cache:
-        refresh()
+    old = max([time.time() - (x or {}).get("t", 0) for x in cache.get("usage", {}).values()] or [1e9])
+    if "topo" not in cache or old >= STALE_S:
+        refresh()           # после долгого простоя — ждать свежие данные (≈0,5 с на машину), не старые
         cache = load("limits-cache.json", {})
     elif time.time() - cache.get("refresh_t", 0) >= CACHE_S:
         cache["refresh_t"] = time.time()
@@ -224,6 +233,11 @@ def line(s, auto):
                 "туда, где окно дальше всего ниже потолка часа; на жёлтых не добавлять, на красных — ничего. "
                 "Окно выше потолка не догружай, даже если неделя отстаёт: перегруженное окно не ускорит неделю, "
                 "треды просто встанут до сброса окна. Свою подписку трать в последнюю очередь.")
+    lag = o["pace"] - o["w_used"]
+    if o["level"] == 0 and lag > 5 and o["f_used"] < o["ceil"]:
+        txt += (f" Неделя своей подписки отстаёт от темпа на {lag:.0f} п.: "
+                + ("последней очередью — значит после подопечных, а не никогда; " if s["subs"] else "")
+                + f"догружай своё окно до потолка часа ({o['ceil']} %), не оставляй его пустым.")
     if o["level"] == 1:
         txt += (" Жёлтый: в автономной работе субагентов на своей подписке не запускать." if s["role"] == "shared"
                 else " Жёлтый: работай ровнее, не опережай темп.")
@@ -285,12 +299,18 @@ def hook_stop(inp):
         return
     s = snapshot()
     o = s["own"]
-    if not o or o["level"] < 2 or st.get("wake_at", 0) > time.time():
+    if o and o["level"] == 2:
+        at = o["resume"]
+    elif st.get("level") == 2:
+        at = time.time() + 60   # модели сказали «красный», а он уже снят (или данных нет) — не оставлять тред спать
+    else:
         return
-    subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(o["resume"]))],
+    if st.get("wake_at", 0) > time.time():
+        return
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(at))],
                      start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL)
-    st["wake_at"] = o["resume"]
+    st["wake_at"] = at
     save("limits-state.json", st)
 
 
@@ -300,6 +320,8 @@ def wake(at):
     st = load("limits-state.json", {})
     if int(st.get("wake_at", 0)) != at:
         return
+    st.pop("level", None)   # повторный будильник «по старому красному» — только один раз
+    save("limits-state.json", st)
     bb("thread", "tell", TID, "[лимиты] Лимит восстановился — продолжай работу с того места, где остановился.",
        timeout=30)
 
