@@ -239,6 +239,11 @@ def snapshot():
         if su:
             subs.append((name, su, judge(su, "dedicated", now)))
     own = judge(own_u, rl, now) if own_u else None
+    ov = load("limits-override.json", None)   # временный режим треда: уровни только по порогам недели
+    if own and ov and now < ov.get("until", 0):
+        w = own["w_used"]
+        own.update(level=2 if w >= ov["red"] else 1 if w >= ov["yellow"] else 0, ov=ov,
+                   resume=(own["w_reset"] if w >= ov["red"] else now) + 60)
     return {"role": rl, "own_u": own_u, "own": own, "subs": subs}
 
 
@@ -262,6 +267,12 @@ def line(s, auto):
                 "туда, где окно дальше всего ниже потолка часа; на жёлтых не добавлять, на красных — ничего. "
                 "Окно выше потолка не догружай, даже если неделя отстаёт: перегруженное окно не ускорит неделю, "
                 "треды просто встанут до сброса окна. Свою подписку трать в последнюю очередь.")
+    if o.get("ov"):
+        v = o["ov"]
+        txt += (f" Временный режим треда до {time.strftime('%d.%m %H:%M', time.gmtime(v['until']))} UTC: окно и темп "
+                f"не учитываются; до {v['yellow']} % недели работай без остановки, с {v['yellow']} % только доводи "
+                f"начатое, к {v['soft']} % доведи его до безопасной точки, на {v['red']} % остановись и скажи пользователю.")
+        return txt
     lag = o["pace"] - o["w_used"]
     if o["level"] == 0 and lag > 5 and (o["ceil"] is None or o["f_used"] < o["ceil"]):
         txt += (f" Неделя своей подписки отстаёт от темпа на {lag:.0f} п.: "
