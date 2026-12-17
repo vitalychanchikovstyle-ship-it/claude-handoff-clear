@@ -119,8 +119,9 @@ def usage(cache, host):
         rc, out = bb("weekly-pace", "show", TID, "--json", timeout=30)
         try:
             c = json.loads(out)
-            if c.get("status") == "ok" and c.get("fiveHour") and c.get("weekly"):
-                v = {"five": [c["fiveHour"]["usedPercent"], ts(c["fiveHour"]["resetsAt"], 5 * 3600)],
+            if c.get("status") == "ok" and c.get("weekly"):   # fiveHour: null — план без окна 5 ч (Ultra)
+                f = c.get("fiveHour")
+                v = {"five": [f["usedPercent"], ts(f["resetsAt"], 5 * 3600)] if f else None,
                      "week": [c["weekly"]["usedPercent"], ts(c["weekly"]["resetsAt"], 7 * 86400)]}
         except Exception:
             pass
@@ -129,8 +130,9 @@ def usage(cache, host):
         try:
             c = json.loads(out)["claude-code"]
             w = {x["kind"]: x for x in c.get("windows", []) if not x.get("model")}
-            if c.get("status") == "ok" and "five-hour" in w and "weekly" in w:
-                v = {"five": [w["five-hour"]["usedPercent"], ts(w["five-hour"]["resetsAt"], 5 * 3600)],
+            if c.get("status") == "ok" and "weekly" in w:
+                f = w.get("five-hour")
+                v = {"five": [f["usedPercent"], ts(f["resetsAt"], 5 * 3600)] if f else None,
                      "week": [w["weekly"]["usedPercent"], ts(w["weekly"]["resetsAt"], 7 * 86400)]}
         except Exception:
             pass
@@ -149,12 +151,14 @@ def usage(cache, host):
 
 def judge(u, rl, now):
     """Уровень 0/1/2 и пояснения по подписке."""
-    f_used, f_reset = u["five"]
     w_used, w_reset = u["week"]
-    if f_reset <= now:      # данные старше сброса: окно уже обнулилось
-        f_used, f_reset = 0, now + 5 * 3600
     if w_reset <= now:
         w_used, w_reset = 0, w_reset + 7 * 86400 * (1 + int((now - w_reset) // (7 * 86400)))
+    if not u.get("five"):   # план без окна 5 ч — судить только по неделе
+        return judge_week(w_used, w_reset, rl, now)
+    f_used, f_reset = u["five"]
+    if f_reset <= now:      # данные старше сброса: окно уже обнулилось
+        f_used, f_reset = 0, now + 5 * 3600
     f_start = f_reset - 5 * 3600
     hour = min(5, max(1, int((now - f_start) // 3600) + 1))
     # окно расходуется ровно до своего конца; если неделя сбросится раньше (последнее окно недели) —
@@ -187,6 +191,19 @@ def judge(u, rl, now):
     return {"level": max(fl, wl), "hour": hour, "ceil": ceil, "pace": pace, "last": last,
             "f_used": f_used, "f_reset": f_reset, "w_used": w_used, "w_reset": w_reset,
             "resume": resume + 60}
+
+
+def judge_week(w_used, w_reset, rl, now):
+    pace = max(0.0, min(100.0, (now - (w_reset - 7 * 86400)) / (7 * 86400) * 100))
+    reserve = 0 if rl == "dedicated" else 5
+    wl = 0 if (w_used < 10 or w_used <= pace - reserve) else 1 if w_used <= pace else 2
+    resume = now if wl < 2 else w_reset - 7 * 86400 + (w_used + reserve) / 100 * 7 * 86400
+    return {"level": wl, "hour": None, "ceil": None, "pace": pace, "last": False, "f_used": None,
+            "f_reset": None, "w_used": w_used, "w_reset": w_reset, "resume": max(now, resume) + 60}
+
+
+def win_txt(j):
+    return f"окно {j['f_used']} % при потолке часа {j['ceil']} %" if j["ceil"] is not None else "без окна 5 ч"
 
 
 def refresh():
@@ -230,14 +247,14 @@ def line(s, auto):
         return None
     o, u = s["own"], s["own_u"]
     rl = "общая" if s["role"] == "shared" else "выделенная"
-    win = (f"окно 5 ч {o['f_used']} %, потолок часа {o['ceil']} % (час {o['hour']} из 5), сброс {hm(o['f_reset'])}"
+    win = ("окна 5 ч у плана нет" if o["ceil"] is None else f"окно 5 ч {o['f_used']} %, потолок часа {o['ceil']} % (час {o['hour']} из 5), сброс {hm(o['f_reset'])}"
            + (f" — последнее окно недели (сброс недели {hm(o['w_reset'])}), его можно выбрать до сброса недели"
               if o["last"] else ""))
     txt = (f"[лимиты {hm(time.time())} UTC] Своя подписка ({rl}): {win}; неделя {o['w_used']} % "
            f"при темпе {o['pace']:.0f} %. Уровень: {NAMES[o['level']]}.")
     if s["subs"]:
-        subs = sorted(s["subs"], key=lambda x: x[2]["f_used"] - x[2]["ceil"])
-        parts = [f"{n}: окно {j['f_used']} % при потолке часа {j['ceil']} %"
+        subs = sorted(s["subs"], key=lambda x: -100 if x[2]["ceil"] is None else x[2]["f_used"] - x[2]["ceil"])
+        parts = [f"{n}: {win_txt(j)}"
                  + (f" (последнее окно недели, сброс недели {hm(j['w_reset'])})" if j["last"] else "")
                  + f", неделя {j['w_used']} % при темпе {j['pace']:.0f} % — {NAMES[j['level']]}"
                  + (f", пауза до {hm(j['resume'])}" if j["level"] == 2 else "") for n, su, j in subs]
@@ -246,10 +263,11 @@ def line(s, auto):
                 "Окно выше потолка не догружай, даже если неделя отстаёт: перегруженное окно не ускорит неделю, "
                 "треды просто встанут до сброса окна. Свою подписку трать в последнюю очередь.")
     lag = o["pace"] - o["w_used"]
-    if o["level"] == 0 and lag > 5 and o["f_used"] < o["ceil"]:
+    if o["level"] == 0 and lag > 5 and (o["ceil"] is None or o["f_used"] < o["ceil"]):
         txt += (f" Неделя своей подписки отстаёт от темпа на {lag:.0f} п.: "
                 + ("последней очередью — значит после подопечных, а не никогда; " if s["subs"] else "")
-                + f"догружай своё окно до потолка часа ({o['ceil']} %), не оставляй его пустым.")
+                + ("не оставляй подписку простаивать." if o["ceil"] is None else
+                   f"догружай своё окно до потолка часа ({o['ceil']} %), не оставляй его пустым."))
     if o["level"] == 1:
         txt += (" Жёлтый: в автономной работе субагентов на своей подписке не запускать." if s["role"] == "shared"
                 else " Жёлтый: работай ровнее, не опережай темп.")
@@ -279,7 +297,7 @@ def maybe_line(ev, inp, force=False):
     if txt:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": ev, "additionalContext": txt}}, ensure_ascii=False))
         if lvl != st.get("level"):
-            oplog(f"ctxl: уровень {NAMES[lvl]} (окно {s['own']['f_used']} %, потолок {s['own']['ceil']} %, "
+            oplog(f"ctxl: уровень {NAMES[lvl]} ({win_txt(s['own'])}, "
                   f"неделя {s['own']['w_used']} %), автономно={auto}")
         st.update(line_t=now, level=lvl, session=sid, red_told=(auto and lvl == 2), line_auto=auto)
         save("limits-state.json", st)
@@ -292,7 +310,7 @@ def stop_subagent(st):
     o = snapshot()["own"]
     if not o or o["level"] < 2:
         return
-    why = (f"[лимиты] Подписка красная (окно {o['f_used']} %, потолок часа {o['ceil']} %). Работа субагента "
+    why = (f"[лимиты] Подписка красная ({win_txt(o)}, неделя {o['w_used']} %). Работа субагента "
            f"остановлена; главный тред продолжит после {hm(o['resume'])} UTC.")
     print(json.dumps({"continue": False, "stopReason": why, "decision": "block", "reason": why}, ensure_ascii=False))
     oplog(f"ctxl: субагент остановлен — {why}")
