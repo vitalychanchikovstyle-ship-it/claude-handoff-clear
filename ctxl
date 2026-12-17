@@ -206,6 +206,45 @@ def win_txt(j):
     return f"окно {j['f_used']} % при потолке часа {j['ceil']} %" if j["ceil"] is not None else "без окна 5 ч"
 
 
+def rot_level(j, ov, now):
+    """Режим ротации: потолка часа нет; красный — с ov['hours']-го часа окна, окно ≥ 90 % или неделя обогнала темп."""
+    f = j["ceil"] is not None and (now - (j["f_reset"] - 5 * 3600) >= ov.get("hours", 4) * 3600 or j["f_used"] >= 90)
+    return 2 if f or (j["w_used"] >= 10 and j["w_used"] > j["pace"]) else 0
+
+
+def rotate(ov):
+    """Переключить мозг треда на следующую свободную подписку круга. Возвращает (имя, свободна ли, resume).
+    Дошли по кругу до первой (домашней) и она не свободна — остаёмся на ней ждать: второго круга нет."""
+    rc, out = bb("brain", "show", TID, timeout=30)
+    try:
+        b = json.loads(out)
+    except Exception:
+        return None
+    now, order = time.time(), ov["rotate"]
+    opts = {o["hostName"]: o for o in b.get("options", [])}
+    cur = next((o["hostName"] for o in b.get("options", []) if o["hostId"] == b.get("selected")), None)
+    i = order.index(cur) if cur in order else -1
+    for k in range(1, len(order) + 1):
+        name = order[(i + k) % len(order)]
+        o = opts.get(name)
+        if not o or not o.get("weekly"):
+            continue
+        f = o.get("fiveHour")
+        u = {"five": [f["usedPercent"], ts(f["resetsAt"], 5 * 3600)] if f else None,
+             "week": [o["weekly"]["usedPercent"], ts(o["weekly"]["resetsAt"], 7 * 86400)]}
+        j = judge(u, "dedicated", now)
+        free = rot_level(j, ov, now) == 0
+        if free or name == order[0]:
+            if name != cur:
+                bb("brain", "use", TID, name, timeout=30)
+            # домашняя занята: ждать её следующего окна (или недели)
+            res = now + 60 if free else (j["f_reset"] + 60 if j["ceil"] is not None and j["f_reset"] > now
+                                         else j["resume"])
+            oplog(f"ctxl: подписка {cur} → {name}" + ("" if free else f" (не свободна — ждать до {hm(res)})"))
+            return name, free, res
+    return None
+
+
 def refresh():
     """Обновить кэш (вызывается отдельным процессом, чтобы хук не ждал bb)."""
     cache = load("limits-cache.json", {})
@@ -239,8 +278,10 @@ def snapshot():
         if su:
             subs.append((name, su, judge(su, "dedicated", now)))
     own = judge(own_u, rl, now) if own_u else None
-    ov = load("limits-override.json", None)   # временный режим треда: уровни только по порогам недели
-    if own and ov and now < ov.get("until", 0):
+    ov = load("limits-override.json", None)   # временный режим треда
+    if own and ov and now < ov.get("until", 0) and ov.get("rotate"):
+        own.update(level=rot_level(own, ov, now), ov=ov)
+    elif own and ov and now < ov.get("until", 0):   # уровни только по порогам недели
         w = own["w_used"]
         own.update(level=2 if w >= ov["red"] else 1 if w >= ov["yellow"] else 0, ov=ov,
                    resume=(own["w_reset"] if w >= ov["red"] else now) + 60)
@@ -267,6 +308,16 @@ def line(s, auto):
                 "туда, где окно дальше всего ниже потолка часа; на жёлтых не добавлять, на красных — ничего. "
                 "Окно выше потолка не догружай, даже если неделя отстаёт: перегруженное окно не ускорит неделю, "
                 "треды просто встанут до сброса окна. Свою подписку трать в последнюю очередь.")
+    if o.get("ov", {}).get("rotate"):
+        v = o["ov"]
+        txt += (f" Режим ротации до {time.strftime('%d.%m %H:%M', time.gmtime(v['until']))} UTC: потолка часа нет, "
+                f"на {v.get('hours', 4) + 1}-м часу окна (или окно ≥ 90 %) — красный; круг подписок: "
+                f"{' → '.join(v['rotate'])}.")
+        if o["level"] == 2:
+            txt += (" Красный: доведи текущий шаг до безопасной точки и закончи ход — подписка сменится сама, "
+                    "«продолжай» придёт сообщением." if auto else
+                    " Красный: ход пользователя не прерывай; после него подписка сменится сама.")
+        return txt
     if o.get("ov"):
         v = o["ov"]
         txt += (f" Временный режим треда до {time.strftime('%d.%m %H:%M', time.gmtime(v['until']))} UTC: окно и темп "
@@ -363,10 +414,23 @@ def hook_pretool(inp):
 
 def hook_stop(inp):
     st = load("limits-state.json", {})
-    if not st.get("auto"):
-        return
     s = snapshot()
     o = s["own"]
+    msg = None
+    if o and o["level"] == 2 and o.get("ov", {}).get("rotate"):
+        r = rotate(o["ov"])
+        if r:
+            refresh()
+            st["level"] = None   # следующая строка — по новой подписке
+            save("limits-state.json", st)
+            if not st.get("auto"):
+                return
+            name, free, at = r
+            if free:
+                at, msg = time.time() + 20, f"[лимиты] Подписка переключена на {name} — продолжай работу с того места, где остановился."
+            o = dict(o, level=2, resume=at)
+    if not st.get("auto"):
+        return
     if o and o["level"] == 2:
         at = o["resume"]
     elif st.get("level") == 2:
@@ -375,14 +439,14 @@ def hook_stop(inp):
         return
     if st.get("wake_at", 0) > time.time():
         return
-    subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(at))],
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(at))] + ([msg] if msg else []),
                      start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL)
-    st["wake_at"] = at
+    st["wake_at"] = int(at)
     save("limits-state.json", st)
 
 
-def wake(at):
+def wake(at, msg=None):
     """Будильник: дождаться времени и разбудить тред (автоматизацию из хода автоматизации создать нельзя)."""
     time.sleep(max(0, at - time.time()))
     st = load("limits-state.json", {})
@@ -390,7 +454,14 @@ def wake(at):
         return
     st.pop("level", None)   # повторный будильник «по старому красному» — только один раз
     save("limits-state.json", st)
-    bb("thread", "tell", TID, "[лимиты] Лимит восстановился — продолжай работу с того места, где остановился.",
+    for _ in range(40):     # идёт сброс контекста (ctxh) — не мешать: сообщение отменило бы очистку
+        try:
+            if json.loads((TDIR / "op.json").read_text()).get("state") not in ("REQUESTED", "FROZEN", "CLEARING"):
+                break
+        except Exception:
+            break
+        time.sleep(15)
+    bb("thread", "tell", TID, msg or "[лимиты] Лимит восстановился — продолжай работу с того места, где остановился.",
        timeout=30)
 
 
@@ -399,7 +470,7 @@ def main():
     if not TID or (CDIR / "limits.off").exists() or (TDIR / "limits.off").exists():
         return
     if a[:1] == ["wake"] and len(a) > 1:
-        return wake(int(a[1]))
+        return wake(int(a[1]), a[2] if len(a) > 2 else None)
     if a[:1] == ["refresh"]:
         return refresh()
     if a[:1] == ["status"]:
