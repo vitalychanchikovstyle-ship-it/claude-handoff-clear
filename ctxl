@@ -313,7 +313,8 @@ def line(s, auto):
     if o.get("ov", {}).get("rotate"):
         v = o["ov"]
         txt += (f" Режим ротации до {time.strftime('%d.%m %H:%M', time.gmtime(v['until']))} UTC: потолка часа и темпа недели нет, "
-                f"красный — на {v.get('hours', 4) + 1}-м часу окна, при окне ≥ {v.get('window', 90)} % или неделе ≥ "
+                "красный — " + (f"на {v.get('hours', 4) + 1}-м часу окна, " if v.get("hours", 4) < 5 else "")
+                + f"при окне ≥ {v.get('window', 90)} % или неделе ≥ "
                 f"{v.get('week', 90)} %; круг подписок: "
                 f"{' → '.join(v['rotate'])}.")
         if o["level"] == 2:
