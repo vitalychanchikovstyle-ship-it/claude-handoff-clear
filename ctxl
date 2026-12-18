@@ -207,10 +207,11 @@ def win_txt(j):
 
 
 def rot_level(j, ov, now):
-    """Режим ротации: потолка часа нет; красный — после ov['hours'] ч окна, окно ≥ ov['window'] % или неделя обогнала темп."""
+    """Режим ротации: ни потолка часа, ни темпа недели; красный — после ov['hours'] ч окна, окно ≥ ov['window'] %
+    или неделя ≥ ov['week'] %."""
     f = j["ceil"] is not None and (now - (j["f_reset"] - 5 * 3600) >= ov.get("hours", 4) * 3600
                                    or j["f_used"] >= ov.get("window", 90))
-    return 2 if f or (j["w_used"] >= 10 and j["w_used"] > j["pace"]) else 0
+    return 2 if f or j["w_used"] >= ov.get("week", 90) else 0
 
 
 def rotate(ov):
@@ -311,8 +312,9 @@ def line(s, auto):
                 "треды просто встанут до сброса окна. Свою подписку трать в последнюю очередь.")
     if o.get("ov", {}).get("rotate"):
         v = o["ov"]
-        txt += (f" Режим ротации до {time.strftime('%d.%m %H:%M', time.gmtime(v['until']))} UTC: потолка часа нет, "
-                f"на {v.get('hours', 4) + 1}-м часу окна или при окне ≥ {v.get('window', 90)} % — красный; круг подписок: "
+        txt += (f" Режим ротации до {time.strftime('%d.%m %H:%M', time.gmtime(v['until']))} UTC: потолка часа и темпа недели нет, "
+                f"красный — на {v.get('hours', 4) + 1}-м часу окна, при окне ≥ {v.get('window', 90)} % или неделе ≥ "
+                f"{v.get('week', 90)} %; круг подписок: "
                 f"{' → '.join(v['rotate'])}.")
         if o["level"] == 2:
             txt += (" Красный: доведи текущий шаг до безопасной точки и закончи ход — подписка сменится сама, "
