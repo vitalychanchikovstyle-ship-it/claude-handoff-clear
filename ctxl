@@ -207,8 +207,9 @@ def win_txt(j):
 
 
 def rot_level(j, ov, now):
-    """Режим ротации: потолка часа нет; красный — с ov['hours']-го часа окна, окно ≥ 90 % или неделя обогнала темп."""
-    f = j["ceil"] is not None and (now - (j["f_reset"] - 5 * 3600) >= ov.get("hours", 4) * 3600 or j["f_used"] >= 90)
+    """Режим ротации: потолка часа нет; красный — после ov['hours'] ч окна, окно ≥ ov['window'] % или неделя обогнала темп."""
+    f = j["ceil"] is not None and (now - (j["f_reset"] - 5 * 3600) >= ov.get("hours", 4) * 3600
+                                   or j["f_used"] >= ov.get("window", 90))
     return 2 if f or (j["w_used"] >= 10 and j["w_used"] > j["pace"]) else 0
 
 
@@ -311,12 +312,12 @@ def line(s, auto):
     if o.get("ov", {}).get("rotate"):
         v = o["ov"]
         txt += (f" Режим ротации до {time.strftime('%d.%m %H:%M', time.gmtime(v['until']))} UTC: потолка часа нет, "
-                f"на {v.get('hours', 4) + 1}-м часу окна (или окно ≥ 90 %) — красный; круг подписок: "
+                f"на {v.get('hours', 4) + 1}-м часу окна или при окне ≥ {v.get('window', 90)} % — красный; круг подписок: "
                 f"{' → '.join(v['rotate'])}.")
         if o["level"] == 2:
             txt += (" Красный: доведи текущий шаг до безопасной точки и закончи ход — подписка сменится сама, "
                     "«продолжай» придёт сообщением." if auto else
-                    " Красный: ход пользователя не прерывай; после него подписка сменится сама.")
+                    " Красный: ход пользователя не прерывай; после него подписка сменится сама и придёт «продолжай».")
         return txt
     if o.get("ov"):
         v = o["ov"]
@@ -414,6 +415,9 @@ def hook_pretool(inp):
 
 def hook_stop(inp):
     st = load("limits-state.json", {})
+    ov = load("limits-override.json", None)
+    if ov and ov.get("rotate") and time.time() < ov.get("until", 0):
+        refresh()           # решение о смене подписки — по свежим данным, не по кэшу двухминутной давности
     s = snapshot()
     o = s["own"]
     msg = None
@@ -422,9 +426,7 @@ def hook_stop(inp):
         if r:
             refresh()
             st["level"] = None   # следующая строка — по новой подписке
-            save("limits-state.json", st)
-            if not st.get("auto"):
-                return
+            st["auto"] = True    # «продолжай» после смены подписки — и после хода пользователя
             name, free, at = r
             if free:
                 at, msg = time.time() + 20, f"[лимиты] Подписка переключена на {name} — продолжай работу с того места, где остановился."
@@ -437,7 +439,7 @@ def hook_stop(inp):
         at = time.time() + 60   # модели сказали «красный», а он уже снят (или данных нет) — не оставлять тред спать
     else:
         return
-    if st.get("wake_at", 0) > time.time():
+    if not msg and st.get("wake_at", 0) > time.time():
         return
     subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(at))] + ([msg] if msg else []),
                      start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
