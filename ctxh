@@ -24,6 +24,7 @@ NUDGE_STEP = 50000    # повтор напоминания каждые 50 ты
 AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|handoff\]|лимиты\])")
 INSERT_MAX = 9000
 HANDOFF_MAX = 12000     # handoff длиннее — с первой попытки не принимается (просьба сократить), со второй — принимается
+STANDARD_MAX = 5000      # <папка треда>/STANDARD.md (правила треда) — вставляется при каждом старте, если не длиннее
 STATE_MAX = (150, 15000)  # STATE.md: строк, символов; больше — после сброса первым делом сжать (это журнал, а не состояние)
 IDLE_WAIT = 60
 CLEAR_TIMEOUT = 30
@@ -320,12 +321,27 @@ def state_check(cwd):
     return out
 
 
+def standard():
+    """Правила треда из <папка треда>/STANDARD.md — грузятся программой, не зависят от общей папки проекта."""
+    p = TDIR / "STANDARD.md"
+    try:
+        t = p.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+    if len(t) > STANDARD_MAX:
+        oplog(f"STANDARD.md {len(t)} симв. > {STANDARD_MAX} — не вставлен, попросил сжать")
+        return (f"\n\n[правила треда] {p} — {len(t)} симв. > {STANDARD_MAX}, не вставлен: сожми его до {STANDARD_MAX} "
+                f"симв. (подробности — в другие файлы ссылками), до этого прочитай его сам.")
+    return f"\n\n[правила треда — {p}, действуют всегда]\n{t}"
+
+
 def hook_session_start(inp):
     src = inp.get("source")
     with Op() as op:
         d = op.d
         d["last_session"] = inp.get("session_id", "")
-        rule = MEMORY_RULE.format(tdir=TDIR) if src == "startup" else ""
+        rule = (MEMORY_RULE.format(tdir=TDIR) if src == "startup" else "") + (
+            standard() if src in ("startup", "compact") else "")
         if src != "startup" or d["state"] not in ("CLEARING", "CLEARED"):
             if rule:
                 emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": rule}})
