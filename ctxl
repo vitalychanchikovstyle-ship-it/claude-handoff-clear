@@ -40,6 +40,7 @@ LINE_EVERY = 3600     # строка модели не реже раза в ча
 AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|handoff\]|лимиты\])")
 NAMES = ["зелёный", "жёлтый", "красный"]
 AHEAD = 10            # окно 5 ч: красный, если расход выше потолка часа больше чем на AHEAD п.
+FABLE_RED = 98        # отдельная недельная полоса Fable: с неё тред на Fable встаёт до её сброса
 SLACK = 5             # продолжение, когда темп времени (20 %/ч) обгонит расход на SLACK п.
 
 
@@ -105,7 +106,7 @@ def topology(cache):
         subs = sorted([h, names.get(h, h)] for h in hosts)
     except Exception:
         pass
-    t = {"t": time.time(), "own": own, "subs": subs}
+    t = {"t": time.time(), "own": own, "subs": subs, "model": thread_model()}
     cache["topo"] = t
     return t
 
@@ -123,6 +124,9 @@ def usage(cache, host):
                 f = c.get("fiveHour")
                 v = {"five": [f["usedPercent"], ts(f["resetsAt"], 5 * 3600)] if f else None,
                      "week": [c["weekly"]["usedPercent"], ts(c["weekly"]["resetsAt"], 7 * 86400)]}
+                # полосы отдельных моделей (Fable) weekly-pace не отдаёт — взять у машины, чья подписка у треда
+                rc2, out2 = bb("settings", "usage", "--json", "--machine", acct_host(cache), timeout=30)
+                v["models"] = model_windows(json.loads(out2)["claude-code"])
         except Exception:
             pass
     else:
@@ -133,7 +137,8 @@ def usage(cache, host):
             if c.get("status") == "ok" and "weekly" in w:
                 f = w.get("five-hour")
                 v = {"five": [f["usedPercent"], ts(f["resetsAt"], 5 * 3600)] if f else None,
-                     "week": [w["weekly"]["usedPercent"], ts(w["weekly"]["resetsAt"], 7 * 86400)]}
+                     "week": [w["weekly"]["usedPercent"], ts(w["weekly"]["resetsAt"], 7 * 86400)],
+                     "models": model_windows(c)}
         except Exception:
             pass
     if v is None:
@@ -147,6 +152,41 @@ def usage(cache, host):
         v = u["v"]          # сбой bb — оставить прежние данные (истёкшие сбросы judge обнулит сам)
     cache["usage"][key] = {"t": time.time(), "v": v}
     return v
+
+
+def model_windows(c):
+    return {x["model"]: [x["usedPercent"], ts(x.get("resetsAt"), 7 * 86400)]
+            for x in c.get("windows", []) if x.get("model")}
+
+
+def acct_host(cache):
+    """Машина, чья подписка сейчас у треда: мозг из brain-switch, иначе своя машина."""
+    rc, out = bb("brain", "show", TID, timeout=30)
+    try:
+        b = json.loads(out)
+        if b.get("selected"):
+            return b["selected"]
+    except Exception:
+        pass
+    return (cache.get("topo") or {}).get("own") or ""
+
+
+def thread_model():
+    rc, out = bb("thread", "show", TID, "--json")
+    try:
+        d = json.loads(out)
+        return ((d.get("executionOptions") or {}).get("model") or d.get("thread", d).get("model") or "").lower()
+    except Exception:
+        return ""
+
+
+def model_used(u, model, now):
+    """(расход %, сброс) полосы модели треда (fable) или None."""
+    key = next((k for k in (u or {}).get("models", {}) if k in model), None)
+    if not key:
+        return None
+    used, reset = u["models"][key]
+    return (0, reset + 7 * 86400) if reset <= now else (used, reset)
 
 
 def judge(u, rl, now):
@@ -223,6 +263,7 @@ def rotate(ov):
     except Exception:
         return None
     now, order = time.time(), ov["rotate"]
+    model = (load("limits-cache.json", {}).get("topo") or {}).get("model", "")
     opts = {o["hostName"]: o for o in b.get("options", [])}
     cur = next((o["hostName"] for o in b.get("options", []) if o["hostId"] == b.get("selected")), None)
     i = order.index(cur) if cur in order else -1
@@ -236,12 +277,26 @@ def rotate(ov):
              "week": [o["weekly"]["usedPercent"], ts(o["weekly"]["resetsAt"], 7 * 86400)]}
         j = judge(u, "dedicated", now)
         free = rot_level(j, ov, now) == 0
+        mu = None
+        if model:   # полоса модели треда (Fable) на этой подписке исчерпана — подписка не свободна
+            try:
+                mu = model_used({"models": model_windows(json.loads(
+                    bb("settings", "usage", "--json", "--machine", o["hostId"], timeout=30)[1])["claude-code"])},
+                    model, now)
+            except Exception:
+                pass
+            if mu and mu[0] >= FABLE_RED:
+                free = False
+            else:
+                mu = None
         if free or name == order[0]:
             if name != cur:
                 bb("brain", "use", TID, name, timeout=30)
             # домашняя занята: ждать её следующего окна (или недели)
             res = now + 60 if free else (j["f_reset"] + 60 if j["ceil"] is not None and j["f_reset"] > now
                                          else j["resume"])
+            if mu:
+                res = max(res, mu[1] + 60)
             oplog(f"ctxl: подписка {cur} → {name}" + ("" if free else f" (не свободна — ждать до {hm(res)})"))
             return name, free, res
     return None
@@ -287,6 +342,11 @@ def snapshot():
         w = own["w_used"]
         own.update(level=2 if w >= ov["red"] else 1 if w >= ov["yellow"] else 0, ov=ov,
                    resume=(own["w_reset"] if w >= ov["red"] else now) + 60)
+    m = model_used(own_u, topo.get("model", ""), now) if own else None
+    if m:
+        own["model"] = m
+        if m[0] >= FABLE_RED:
+            own.update(level=2, resume=max(own["resume"], m[1] + 60))
     return {"role": rl, "own_u": own_u, "own": own, "subs": subs}
 
 
@@ -298,8 +358,12 @@ def line(s, auto):
     win = ("окна 5 ч у плана нет" if o["ceil"] is None else f"окно 5 ч {o['f_used']} %, потолок часа {o['ceil']} % (час {o['hour']} из 5), сброс {hm(o['f_reset'])}"
            + (f" — последнее окно недели (сброс недели {hm(o['w_reset'])}), его можно выбрать до сброса недели"
               if o["last"] else ""))
+    fab = (f"; отдельная полоса Fable {o['model'][0]} %, сброс "
+           f"{time.strftime('%d.%m %H:%M', time.gmtime(o['model'][1]))}"
+           + (" — исчерпана, на Fable работать нельзя до сброса" if o["model"][0] >= FABLE_RED else "")
+           if o.get("model") else "")
     txt = (f"[лимиты {hm(time.time())} UTC] Своя подписка ({rl}): {win}; неделя {o['w_used']} % "
-           f"при темпе {o['pace']:.0f} %. Уровень: {NAMES[o['level']]}.")
+           f"при темпе {o['pace']:.0f} %{fab}. Уровень: {NAMES[o['level']]}.")
     if s["subs"]:
         subs = sorted(s["subs"], key=lambda x: -100 if x[2]["ceil"] is None else x[2]["f_used"] - x[2]["ceil"])
         parts = [f"{n}: {win_txt(j)}"
@@ -339,7 +403,9 @@ def line(s, auto):
         txt += (" Жёлтый: в автономной работе субагентов на своей подписке не запускать." if s["role"] == "shared"
                 else " Жёлтый: работай ровнее, не опережай темп.")
     elif o["level"] == 2:
-        txt += (f" Красный: доведи текущий шаг и закончи ход строкой «пауза до {hm(o['resume'])} UTC» — "
+        pz = (time.strftime('%d.%m %H:%M', time.gmtime(o['resume'])) if o['resume'] - time.time() > 20 * 3600
+              else hm(o['resume']))
+        txt += (f" Красный: доведи текущий шаг и закончи ход строкой «пауза до {pz} UTC» — "
                 "продолжение придёт само." if auto else
                 " Красный: ход пользователя не прерывай, но один раз предупреди его о лимите до тяжёлой работы.")
     return txt
