@@ -9,7 +9,7 @@ DST="$HOME/.claude/handoff"
 mkdir -p "$DST"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
 mkdir -p "$DST/kit/templates"
-for f in ctxh ctxl ctxc handoff-rules.md kit/user_words.py kit/precheck.py kit/layout_check.py \
+for f in ctxh ctxl ctxc handoff-rules.md kit/user_words.py kit/history.py kit/precheck.py kit/layout_check.py \
          kit/templates/STANDARD.md kit/templates/PLAN.md kit/templates/STATE.md kit/templates/MAP.md; do
   if [ -n "$SRC" ] && [ -f "$SRC/$f" ]; then cp "$SRC/$f" "$DST/$f.new"
   else curl -fsSL "$RAW/$f" -o "$DST/$f.new"; fi
