@@ -189,13 +189,14 @@ def model_used(u, model, now):
     return (0, reset + 7 * 86400) if reset <= now else (used, reset)
 
 
-def judge(u, rl, now):
-    """Уровень 0/1/2 и пояснения по подписке."""
+def judge(u, rl, now, week_pace=True):
+    """Уровень 0/1/2 и пояснения по подписке. week_pace=False (тред на Fable): темп недели не действует,
+    неделя красная только при исчерпании; окно 5 ч — как обычно."""
     w_used, w_reset = u["week"]
     if w_reset <= now:
         w_used, w_reset = 0, w_reset + 7 * 86400 * (1 + int((now - w_reset) // (7 * 86400)))
     if not u.get("five"):   # план без окна 5 ч — судить только по неделе
-        return judge_week(w_used, w_reset, rl, now)
+        return judge_week(w_used, w_reset, rl, now, week_pace)
     f_used, f_reset = u["five"]
     if f_reset <= now:      # данные старше сброса: окно уже обнулилось
         f_used, f_reset = 0, now + 5 * 3600
@@ -215,7 +216,9 @@ def judge(u, rl, now):
         fl = 1
     else:
         fl = 0
-    if w_used < 10 or w_used <= pace - reserve:
+    if not week_pace:
+        wl = 2 if w_used >= FABLE_RED else 0
+    elif w_used < 10 or w_used <= pace - reserve:
         wl = 0
     elif w_used <= pace:
         wl = 1
@@ -227,17 +230,22 @@ def judge(u, rl, now):
         resume = max(resume, f_reset if f_used >= red_f else
                      min(f_reset, f_start + (f_used + SLACK) / 100 * span))
     if wl == 2:
-        resume = max(resume, w_reset - 7 * 86400 + (w_used + reserve) / 100 * 7 * 86400)
+        resume = max(resume, w_reset if not week_pace else
+                     w_reset - 7 * 86400 + (w_used + reserve) / 100 * 7 * 86400)
     return {"level": max(fl, wl), "hour": hour, "ceil": ceil, "pace": pace, "last": last,
             "f_used": f_used, "f_reset": f_reset, "w_used": w_used, "w_reset": w_reset,
             "resume": resume + 60}
 
 
-def judge_week(w_used, w_reset, rl, now):
+def judge_week(w_used, w_reset, rl, now, week_pace=True):
     pace = max(0.0, min(100.0, (now - (w_reset - 7 * 86400)) / (7 * 86400) * 100))
     reserve = 0 if rl == "dedicated" else 5
-    wl = 0 if (w_used < 10 or w_used <= pace - reserve) else 1 if w_used <= pace else 2
-    resume = now if wl < 2 else w_reset - 7 * 86400 + (w_used + reserve) / 100 * 7 * 86400
+    if not week_pace:
+        wl = 2 if w_used >= FABLE_RED else 0
+        resume = now if wl < 2 else w_reset
+    else:
+        wl = 0 if (w_used < 10 or w_used <= pace - reserve) else 1 if w_used <= pace else 2
+        resume = now if wl < 2 else w_reset - 7 * 86400 + (w_used + reserve) / 100 * 7 * 86400
     return {"level": wl, "hour": None, "ceil": None, "pace": pace, "last": False, "f_used": None,
             "f_reset": None, "w_used": w_used, "w_reset": w_reset, "resume": max(now, resume) + 60}
 
@@ -334,7 +342,8 @@ def snapshot():
         su = (cache.get("usage", {}).get(h) or {}).get("v")
         if su:
             subs.append((name, su, judge(su, "dedicated", now)))
-    own = judge(own_u, rl, now) if own_u else None
+    m = model_used(own_u, topo.get("model", ""), now) if own_u else None
+    own = judge(own_u, rl, now, week_pace=not m) if own_u else None   # тред на Fable: темп недели не действует
     ov = load("limits-override.json", None)   # временный режим треда
     if own and ov and now < ov.get("until", 0) and ov.get("rotate"):
         own.update(level=rot_level(own, ov, now), ov=ov)
@@ -342,7 +351,6 @@ def snapshot():
         w = own["w_used"]
         own.update(level=2 if w >= ov["red"] else 1 if w >= ov["yellow"] else 0, ov=ov,
                    resume=(own["w_reset"] if w >= ov["red"] else now) + 60)
-    m = model_used(own_u, topo.get("model", ""), now) if own else None
     if m:
         own["model"] = m
         if m[0] >= FABLE_RED:
@@ -361,8 +369,8 @@ def line(s, auto):
     fab = (f"; отдельная полоса Fable {o['model'][0]} %, сброс "
            f"{time.strftime('%d.%m %H:%M', time.gmtime(o['model'][1]))}"
            + (" — исчерпана, на Fable работать нельзя до сброса" if o["model"][0] >= FABLE_RED else
-              " — темп этой полосы не ограничивает (красный на её шкале — не повод вставать): "
-              "работай, пока она не исчерпана, окно 5 ч — по потолку часа")
+              " — тред на Fable: ни темп этой полосы, ни темп общей недели не ограничивают (красный на их шкалах — "
+              "не повод вставать); работай, пока полоса Fable и неделя не исчерпаны, окно 5 ч — по потолку часа")
            if o.get("model") else "")
     txt = (f"[лимиты {hm(time.time())} UTC] Своя подписка ({rl}): {win}; неделя {o['w_used']} % "
            f"при темпе {o['pace']:.0f} %{fab}. Уровень: {NAMES[o['level']]}.")
