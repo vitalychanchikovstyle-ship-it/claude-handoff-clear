@@ -20,6 +20,7 @@ RULES = str(CTXH_DIR / "handoff-rules.md")
 THRESHOLD = float(os.environ.get("CTXH_THRESHOLD", "0.15"))
 NUDGE_OVER = 0.03     # напоминание посреди автономного хода — когда порог превышен на 3 п.
 USER_NUDGE = 0.30     # в ходе пользователя — только у края: автокомпакт бывает уже около 37 % (окно 1 млн у bb, 400 тыс. у модели)
+NUDGE_STEP = 50000    # повтор напоминания каждые 50 тыс. роста контекста, пока ход не кончился
 AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|handoff\]|лимиты\])")
 INSERT_MAX = 9000
 IDLE_WAIT = 60
@@ -324,22 +325,27 @@ def hook_precompact(inp):
 
 # ---------- исполнитель ----------
 def nudge(inp):
-    """Ход перерос порог (handoff запрашивается только в конце хода) — один раз сказать модели закончить ход.
-    Автономный — с порога + 3 п., ход пользователя — с USER_NUDGE (до автокомпакта)."""
+    """Ход перерос порог (handoff запрашивается только в конце хода) — сказать модели закончить ход.
+    Автономный — с порога + 3 п., ход пользователя — с USER_NUDGE; дальше повтор через каждые NUDGE_STEP токенов."""
     if inp.get("agent_id"):
         return False
     sid = inp.get("session_id", "")
     with Op() as op:
         d = op.d
-        if d["state"] != "NONE" or d.get("ban_session") == sid or d.get("nudged") == sid:
+        if d["state"] != "NONE" or d.get("ban_session") == sid:
             return False
         u = context_usage(sid)
         if not u or u[0] / u[1] < (THRESHOLD + NUDGE_OVER if d.get("auto") else USER_NUDGE):
             return False
-        d["nudged"] = sid
-    oplog(f"PreToolUse: напоминание закончить ход, контекст {u[0]}")
+        last = d.get("nudged_at", 0) if d.get("nudged") == sid else 0
+        if last and last <= u[0] < last + NUDGE_STEP:   # контекст упал (автокомпакт) — считать заново
+            return False
+        again = bool(last) and u[0] >= last
+        d.update(nudged=sid, nudged_at=u[0])
+    oplog(f"PreToolUse: напоминание закончить ход{' (повтор)' if again else ''}, контекст {u[0]}")
     emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": (
-        f"[handoff] Контекст {u[0] // 1000} тыс. — выше порога сброса, а handoff запрашивается только в конце хода. "
+        ("[handoff] ПОВТОРНО: ход всё ещё не закончен. " if again else "[handoff] ")
+        + f"Контекст {u[0] // 1000} тыс. — выше порога сброса, а handoff запрашивается только в конце хода. "
         "Доведи текущий шаг до безопасной точки (не начинай новый большой шаг) и закончи ход коротким отчётом — "
         "код запросит handoff, сбросит контекст и разбудит тред; работа продолжится в новой сессии.")}})
     return True
