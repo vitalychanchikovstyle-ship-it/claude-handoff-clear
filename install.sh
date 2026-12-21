@@ -43,6 +43,8 @@ for ev, matcher in (("UserPromptSubmit", None), ("PostToolUse", None), ("PreTool
     if matcher:
         g = {"matcher": matcher, **g}
     lst.append(g)
+# автокомпакт — только страховка у края окна 1M (по умолчанию «auto» ≈ 400 тыс. для 1M-моделей); сброс делает ctxh
+d.setdefault("autoCompactWindow", 1000000)
 tmp = p + ".tmp"
 with open(tmp, "w") as f:
     json.dump(d, f, ensure_ascii=False, indent=2)
