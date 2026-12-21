@@ -309,6 +309,22 @@ MEMORY_RULE = """[память треда] Записывай сразу, в т�
 а не пересказывает их. Если в ходе что-то записал — последняя строка ответа «записано: … → файл»."""
 
 
+KIT = Path.home() / ".claude" / "handoff" / "kit"
+
+
+def kit_offer():
+    """Тред пережил сброс, а своих правил нет — предложить ядро системы работы по шаблонам (kit/templates)."""
+    if (TDIR / "STANDARD.md").exists() or not (KIT / "templates").is_dir():
+        return ""
+    oplog("нет STANDARD.md — предложено ядро системы работы (kit)")
+    return (f"[система работы] Работа треда длиннее одной сессии, а своих правил у него нет. Одним шагом заведи ядро по "
+            f"шаблонам {KIT}/templates в {TDIR}: STANDARD.md (общие правила письма; заполни «Рамки работы» и "
+            f"«Напоминание» под свою задачу), PLAN.md (шаги со статусами), MAP.md (что где лежит); STATE.md перепиши "
+            f"по шаблону. Если CLAUDE.md проекта держит память в другой папке — там и оставь, в MAP.md отметь где. "
+            f"Проверка — `python3 -I {KIT}/layout_check.py`; слова пользователя — `{KIT}/user_words.py`; перед "
+            f"отправкой документа — `{KIT}/precheck.py`. Потом продолжай. ")
+
+
 def state_check(cwd):
     """STATE.md разросся в журнал — первым делом сжать (на свежем контексте, а не в конце сессии)."""
     out = ""
@@ -373,7 +389,7 @@ def hook_session_start(inp):
             text = copy.read_text(encoding="utf-8", errors="replace")
         except Exception:
             text = None
-        head = f"[handoff] Контекст треда очищен (причина: {d.get('reason')}). " + state_check(inp.get("cwd"))
+        head = f"[handoff] Контекст треда очищен (причина: {d.get('reason')}). " + state_check(inp.get("cwd")) + kit_offer()
         if text is not None and len(text) <= INSERT_MAX:
             ctx = head + f"Ниже handoff предыдущей сессии (копия: {copy}). Продолжай по нему.\n\n" + text
         else:
