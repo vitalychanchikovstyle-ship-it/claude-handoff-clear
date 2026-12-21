@@ -360,7 +360,9 @@ def line(s, auto):
               if o["last"] else ""))
     fab = (f"; отдельная полоса Fable {o['model'][0]} %, сброс "
            f"{time.strftime('%d.%m %H:%M', time.gmtime(o['model'][1]))}"
-           + (" — исчерпана, на Fable работать нельзя до сброса" if o["model"][0] >= FABLE_RED else "")
+           + (" — исчерпана, на Fable работать нельзя до сброса" if o["model"][0] >= FABLE_RED else
+              " — темп этой полосы не ограничивает (красный на её шкале — не повод вставать): "
+              "работай, пока она не исчерпана, окно 5 ч — по потолку часа")
            if o.get("model") else "")
     txt = (f"[лимиты {hm(time.time())} UTC] Своя подписка ({rl}): {win}; неделя {o['w_used']} % "
            f"при темпе {o['pace']:.0f} %{fab}. Уровень: {NAMES[o['level']]}.")
