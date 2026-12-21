@@ -19,6 +19,7 @@ STORAGE = Path(os.environ.get("BB_DATA_DIR") or HOME / ".bb") / "thread-storage"
 RULES = str(CTXH_DIR / "handoff-rules.md")
 THRESHOLD = float(os.environ.get("CTXH_THRESHOLD", "0.15"))
 NUDGE_OVER = 0.03     # напоминание посреди автономного хода — когда порог превышен на 3 п.
+USER_NUDGE = 0.30     # в ходе пользователя — только у края: автокомпакт бывает уже около 37 % (окно 1 млн у bb, 400 тыс. у модели)
 AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|handoff\]|лимиты\])")
 INSERT_MAX = 9000
 IDLE_WAIT = 60
@@ -255,7 +256,8 @@ def hook_prompt(inp):
     with Op() as op:
         d = op.d
         d["last_session"] = sid
-        d["auto"] = bool(AUTO_RE.match(inp.get("prompt") or ""))
+        if not (inp.get("prompt") or "").lstrip().startswith("<task-notification>"):  # уведомление фона — не ход пользователя
+            d["auto"] = bool(AUTO_RE.match(inp.get("prompt") or ""))
         if d["state"] == "FROZEN" and d.get("session_id") == sid and not p.startswith("сбрасываемся"):
             oplog("сообщение пользователя после handoff до очистки → отмена (NONE)")
             op.reset()
@@ -322,17 +324,17 @@ def hook_precompact(inp):
 
 # ---------- исполнитель ----------
 def nudge(inp):
-    """Автономный ход перерос порог (handoff запрашивается только в конце хода) — один раз сказать модели закончить ход."""
+    """Ход перерос порог (handoff запрашивается только в конце хода) — один раз сказать модели закончить ход.
+    Автономный — с порога + 3 п., ход пользователя — с USER_NUDGE (до автокомпакта)."""
     if inp.get("agent_id"):
         return False
     sid = inp.get("session_id", "")
     with Op() as op:
         d = op.d
-        if (not d.get("auto") or d["state"] != "NONE" or d.get("ban_session") == sid
-                or d.get("nudged") == sid):
+        if d["state"] != "NONE" or d.get("ban_session") == sid or d.get("nudged") == sid:
             return False
         u = context_usage(sid)
-        if not u or u[0] / u[1] < THRESHOLD + NUDGE_OVER:
+        if not u or u[0] / u[1] < (THRESHOLD + NUDGE_OVER if d.get("auto") else USER_NUDGE):
             return False
         d["nudged"] = sid
     oplog(f"PreToolUse: напоминание закончить ход, контекст {u[0]}")
