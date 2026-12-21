@@ -24,6 +24,7 @@ NUDGE_STEP = 50000    # повтор напоминания каждые 50 ты
 AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|handoff\]|лимиты\])")
 INSERT_MAX = 9000
 HANDOFF_MAX = 12000     # handoff длиннее — с первой попытки не принимается (просьба сократить), со второй — принимается
+REMIND_MAX = 600         # раздел «## Напоминание…» в STANDARD.md — при каждом сообщении и в просьбе о handoff
 STANDARD_MAX = 5000      # <папка треда>/STANDARD.md (правила треда) — вставляется при каждом старте, если не длиннее
 STATE_MAX = (150, 15000)  # STATE.md: строк, символов; больше — после сброса первым делом сжать (это журнал, а не состояние)
 IDLE_WAIT = 60
@@ -169,7 +170,8 @@ def ask_handoff(reason, extra=""):
          f"(ориентир 20–80 строк): детали — в файлах, в handoff ссылки. ")
     if reason == "пользователь":
         s += "Пользователь сам попросил сброс — в «## Ошибки и тупики» опиши, что пробовали и почему не сработало. "
-    return s + extra + "Больше ничего не делай и закончи ход — очистку выполнит код."
+    rem = reminder()
+    return s + extra + (rem + " " if rem else "") + "Больше ничего не делай и закончи ход — очистку выполнит код."
 
 
 def emit(obj):
@@ -287,6 +289,10 @@ def hook_prompt(inp):
             if d["state"] == "REQUESTED":
                 emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                       "additionalContext": ask_handoff("пользователь")}})
+        else:
+            rem = reminder()
+            if rem:
+                emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": rem}})
 
 
 MEMORY_RULE = """[память треда] Записывай сразу, в том же ходе, до ответа — не перед сбросом: после сброса контекста \
@@ -333,6 +339,22 @@ def standard():
         return (f"\n\n[правила треда] {p} — {len(t)} симв. > {STANDARD_MAX}, не вставлен: сожми его до {STANDARD_MAX} "
                 f"симв. (подробности — в другие файлы ссылками), до этого прочитай его сам.")
     return f"\n\n[правила треда — {p}, действуют всегда]\n{t}"
+
+
+def reminder():
+    """Раздел «## Напоминание…» из <папка треда>/STANDARD.md (до следующего «## » или конца файла)."""
+    try:
+        t = (TDIR / "STANDARD.md").read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+    m = re.search(r"^## Напоминание[^\n]*\n(.*?)(?=^## |\Z)", t, re.M | re.S)
+    if not m or not m.group(1).strip():
+        return ""
+    r = m.group(1).strip()
+    if len(r) > REMIND_MAX:
+        oplog(f"напоминание треда {len(r)} симв. > {REMIND_MAX} — не вставлено")
+        return f"[напоминание треда] раздел «## Напоминание» в STANDARD.md — {len(r)} симв. > {REMIND_MAX}: сожми."
+    return f"[напоминание треда] {r}"
 
 
 def hook_session_start(inp):
