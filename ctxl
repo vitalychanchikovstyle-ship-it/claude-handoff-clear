@@ -519,7 +519,9 @@ def hook_stop(inp):
         at = time.time() + 60   # модели сказали «красный», а он уже снят (или данных нет) — не оставлять тред спать
     else:
         return
-    if not msg and st.get("wake_at", 0) > time.time():
+    # будильник уже стоит и сработает не позже нужного — второй не нужен; стоит на более позднее время (остался
+    # от прежней подписки) — заменить, иначе тред проспит: старый увидит чужой wake_at и выйдет молча
+    if not msg and time.time() < st.get("wake_at", 0) <= at + 60:
         return
     subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(at))] + ([msg] if msg else []),
                      start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
