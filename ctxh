@@ -458,7 +458,10 @@ def nudge(inp):
 
 
 def hook_pretool(inp):
-    """Порог пройден → новые фоновые задачи не запускаем: сброс ждёт, пока фон пуст."""
+    """Порог пройден → новые фоновые задачи не запускаем: сброс ждёт, пока фон пуст.
+    Помощника не касается: контекст здесь — ведущего, а сброс и так ждёт конца помощника."""
+    if inp.get("agent_id"):
+        return
     name, ti = inp.get("tool_name", ""), inp.get("tool_input") or {}
     bg = ti.get("run_in_background")
     if not ((name in ("Agent", "Task") and bg is not False) or (name == "Bash" and bg is True)):
