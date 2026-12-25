@@ -22,6 +22,8 @@
 Ходы пользователя не блокируются — модель только видит строку. В автономных ходах
 (сообщения других тредов, автоматизации, системные) жёлтый запрещает субагентов
 на общей подписке, красный — пауза с автопродолжением (фоновый будильник: `bb thread tell`).
+Ротация (<папка треда>/limits-override.json: {"rotate": [машины], "window": 83, "week": 95, "until": время}):
+подписку треда программа меняет сама через brain-switch, не прерывая хода; пауза — только когда исчерпаны все.
 Выключатели: ~/.claude/handoff/limits.off, <папка треда>/limits.off.
 """
 import json, os, re, subprocess, sys, time
@@ -254,60 +256,107 @@ def win_txt(j):
     return f"окно {j['f_used']} % при потолке часа {j['ceil']} %" if j["ceil"] is not None else "без окна 5 ч"
 
 
-def rot_level(j, ov, now):
-    """Режим ротации: ни потолка часа, ни темпа недели; красный — после ov['hours'] ч окна, окно ≥ ov['window'] %
+def rot_class(j, ov):
+    """Режим ротации: 0 — подписка в норме по обычным правилам; 1 — опережает темп или потолок часа, но не исчерпана
+    (брать, только когда нормальных нет: чужие автономные треды на ней уже на паузе); 2 — исчерпана: окно ≥ ov['window'] %
     или неделя ≥ ov['week'] %."""
-    f = j["ceil"] is not None and (now - (j["f_reset"] - 5 * 3600) >= ov.get("hours", 4) * 3600
-                                   or j["f_used"] >= ov.get("window", 90))
-    return 2 if f or j["w_used"] >= ov.get("week", 90) else 0
+    if (j["ceil"] is not None and j["f_used"] >= ov.get("window", 83)) or j["w_used"] >= ov.get("week", 95):
+        return 2
+    return 1 if j["level"] == 2 else 0
 
 
-def rotate(ov):
-    """Переключить мозг треда на следующую свободную подписку круга. Возвращает (имя, свободна ли, resume).
-    Дошли по кругу до первой (домашней) и она не свободна — остаёмся на ней ждать: второго круга нет."""
+def rot_free_at(j, ov, now):
+    """Когда исчерпанная подписка снова годится."""
+    t = now
+    if j["ceil"] is not None and j["f_used"] >= ov.get("window", 83):
+        t = max(t, j["f_reset"])
+    if j["w_used"] >= ov.get("week", 95):
+        t = max(t, j["w_reset"])
+    return t + 60
+
+
+def rotate(ov, now):
+    """Выбрать треду подписку из ov['rotate'] и переключить мозг. Первая — та, чья неделя сбросится раньше: её остаток
+    сгорит первым. С подписки, которая в норме, уходить только на зелёную с более ранним сбросом недели.
+    Возвращает (имя, данные, None) или (None, None, когда освободится первая) — все исчерпаны."""
     rc, out = bb("brain", "show", TID, timeout=30)
     try:
         b = json.loads(out)
     except Exception:
         return None
-    now, order = time.time(), ov["rotate"]
-    model = (load("limits-cache.json", {}).get("topo") or {}).get("model", "")
-    opts = {o["hostName"]: o for o in b.get("options", [])}
-    cur = next((o["hostName"] for o in b.get("options", []) if o["hostId"] == b.get("selected")), None)
-    i = order.index(cur) if cur in order else -1
-    for k in range(1, len(order) + 1):
-        name = order[(i + k) % len(order)]
-        o = opts.get(name)
-        if not o or not o.get("weekly"):
+    model, rl = (load("limits-cache.json", {}).get("topo") or {}).get("model", ""), role()
+    sel = b.get("selected") or b.get("threadHostId")
+    cand, cur, waits = [], None, []
+    for o in b.get("options", []):
+        name = o["hostName"]
+        if name not in ov["rotate"] or not o.get("weekly"):
             continue
-        f = o.get("fiveHour")
-        u = {"five": [f["usedPercent"], ts(f["resetsAt"], 5 * 3600)] if f else None,
-             "week": [o["weekly"]["usedPercent"], ts(o["weekly"]["resetsAt"], 7 * 86400)]}
-        j = judge(u, "dedicated", now)
-        free = rot_level(j, ov, now) == 0
-        mu = None
-        if model:   # полоса модели треда (Fable) на этой подписке исчерпана — подписка не свободна
+        f, models = o.get("fiveHour"), {}
+        if "fable" in model:
             try:
-                mu = model_used({"models": model_windows(json.loads(
-                    bb("settings", "usage", "--json", "--machine", o["hostId"], timeout=30)[1])["claude-code"])},
-                    model, now)
+                models = model_windows(json.loads(
+                    bb("settings", "usage", "--json", "--machine", o["hostId"], timeout=30)[1])["claude-code"])
             except Exception:
                 pass
-            if mu and mu[0] >= FABLE_RED:
-                free = False
-            else:
-                mu = None
-        if free or name == order[0]:
-            if name != cur:
-                bb("brain", "use", TID, name, timeout=30)
-            # домашняя занята: ждать её следующего окна (или недели)
-            res = now + 60 if free else (j["f_reset"] + 60 if j["ceil"] is not None and j["f_reset"] > now
-                                         else j["resume"])
-            if mu:
-                res = max(res, mu[1] + 60)
-            oplog(f"ctxl: подписка {cur} → {name}" + ("" if free else f" (не свободна — ждать до {hm(res)})"))
-            return name, free, res
-    return None
+        u = {"five": [f["usedPercent"], ts(f["resetsAt"], 5 * 3600)] if f else None,
+             "week": [o["weekly"]["usedPercent"], ts(o["weekly"]["resetsAt"], 7 * 86400)], "models": models}
+        m = model_used(u, model, now)
+        j = judge(u, rl, now, week_pace=not m)
+        c, at = rot_class(j, ov), rot_free_at(j, ov, now)
+        if m and m[0] >= FABLE_RED:     # полоса модели треда исчерпана
+            c, at = 2, max(at, m[1] + 60)
+        x = {"name": name, "u": u, "c": c, "green": j["level"] == 0, "reset": j["w_reset"]}
+        if c == 2:
+            waits.append(at)
+        else:
+            cand.append(x)
+            if o["hostId"] == sel:
+                cur = x
+    if not cand:
+        return (None, None, min(waits)) if waits else None
+    normal = [x for x in cand if x["c"] == 0]
+    if cur and cur["c"] == 0:
+        best = min([cur] + [x for x in normal if x["green"]], key=lambda x: x["reset"])
+    elif normal:
+        best = min(normal, key=lambda x: x["reset"])
+    else:
+        best = cur or min(cand, key=lambda x: x["reset"])
+    if best is not cur:
+        rc, _ = bb("brain", "use", TID, best["name"], timeout=30)
+        if rc != 0:
+            return None
+        old = next((o["hostName"] for o in b.get("options", []) if o["hostId"] == sel), sel)
+        oplog(f"ctxl: подписка {old} → {best['name']}")
+    return best["name"], best["u"], None
+
+
+def rotation():
+    ov = load("limits-override.json", None)
+    return ov if ov and ov.get("rotate") and time.time() < ov.get("until", 0) else None
+
+
+def keep_rotating(calm=False):
+    """Сменить подписку, не прерывая хода (запросы треда идут через шлюз brain-switch, смена действует со следующего
+    запроса). Посреди хода — только если нынешняя вышла за норму; calm (конец хода) — и ради более раннего сброса."""
+    ov = rotation()
+    if not ov:
+        return
+    o = snapshot()["own"]
+    c, now = o.get("cls", 0) if o else 2, time.time()
+    st = load("limits-rotate.json", {})
+    # выход за норму — не чаще раза в 5 минут; исчерпана — сразу, а если заняты все, то не раньше, чем освободится первая
+    if (c == 0 and not calm) or (c == 1 and now - st.get("t", 0) < 300) or (c == 2 and now < st.get("wait", 0)
+                                                                            and now - st.get("t", 0) < 300):
+        return
+    r = rotate(ov, now)
+    if not r:
+        return
+    name, u, wait = r
+    save("limits-rotate.json", {"t": now, "wait": wait or 0, "name": name})
+    if u:
+        cache = load("limits-cache.json", {})
+        cache.setdefault("usage", {})["thread"] = {"t": now, "v": u}
+        save("limits-cache.json", cache)
 
 
 def refresh():
@@ -346,14 +395,17 @@ def snapshot():
     own = judge(own_u, rl, now, week_pace=not m) if own_u else None   # тред на Fable: темп недели не действует
     ov = load("limits-override.json", None)   # временный режим треда
     if own and ov and now < ov.get("until", 0) and ov.get("rotate"):
-        own.update(level=rot_level(own, ov, now), ov=ov)
+        c, wait = rot_class(own, ov), load("limits-rotate.json", {}).get("wait", 0)
+        if m and m[0] >= FABLE_RED:
+            c = 2
+        own.update(level=2 if c == 2 else 0, cls=c, ov=ov, resume=wait if wait > now else rot_free_at(own, ov, now))
     elif own and ov and now < ov.get("until", 0):   # уровни только по порогам недели
         w = own["w_used"]
         own.update(level=2 if w >= ov["red"] else 1 if w >= ov["yellow"] else 0, ov=ov,
                    resume=(own["w_reset"] if w >= ov["red"] else now) + 60)
     if m:
         own["model"] = m
-        if m[0] >= FABLE_RED:
+        if m[0] >= FABLE_RED and not own.get("ov", {}).get("rotate"):
             own.update(level=2, resume=max(own["resume"], m[1] + 60))
     return {"role": rl, "own_u": own_u, "own": own, "subs": subs}
 
@@ -386,16 +438,14 @@ def line(s, auto):
                 "треды просто встанут до сброса окна. Свою подписку трать в последнюю очередь.")
     if o.get("ov", {}).get("rotate"):
         v = o["ov"]
-        txt += (f" Режим ротации до {time.strftime('%d.%m %H:%M', time.gmtime(v['until']))} UTC: потолка часа и темпа недели нет, "
-                "красный — " + (f"на {v.get('hours', 4) + 1}-м часу окна, " if v.get("hours", 4) < 5 else "")
-                + f"при окне ≥ {v.get('window', 90)} % или неделе ≥ "
-                f"{v.get('week', 90)} %; круг подписок: "
-                f"{' → '.join(v['rotate'])}. Пока уровень не красный, сам по окну не останавливайся и шагов не откладывай "
-                "(прежние свои пороги окна вроде «80 %» не действуют): на красном подписку сменит хук, «продолжай» придёт сам.")
+        txt += (f" Подписку этому треду меняет программа сама, посреди работы, между: {', '.join(v['rotate'])}. Потолок часа и темп "
+                "недели этот тред не останавливают: работай без пауз, помощников запускай, сам подписку не переключай "
+                f"и своих порогов не держи. Красный — только когда исчерпаны все (окно ≥ {v.get('window', 83)} % или "
+                f"неделя ≥ {v.get('week', 95)} %).")
         if o["level"] == 2:
-            txt += (" Красный: доведи текущий шаг до безопасной точки и закончи ход — подписка сменится сама, "
-                    "«продолжай» придёт сообщением." if auto else
-                    " Красный: ход пользователя не прерывай; после него подписка сменится сама и придёт «продолжай».")
+            pz = time.strftime('%d.%m %H:%M', time.gmtime(o['resume']))
+            txt += (f" Исчерпаны все: доведи текущий шаг и закончи ход строкой «пауза до {pz} UTC» — продолжение придёт само."
+                    if auto else f" Исчерпаны все до {pz} UTC: ход пользователя не прерывай, но предупреди его один раз.")
         return txt
     if o.get("ov"):
         v = o["ov"]
@@ -423,6 +473,7 @@ def line(s, auto):
 
 # ---------- хуки ----------
 def maybe_line(ev, inp, force=False):
+    keep_rotating()
     st = load("limits-state.json", {})
     if inp.get("agent_id"):
         return stop_subagent(st)
@@ -481,6 +532,7 @@ def hook_pretool(inp):
     st = load("limits-state.json", {})
     if not st.get("auto"):
         return
+    keep_rotating()
     s = snapshot()
     o = s["own"]
     if not o or o["level"] == 0 or (s["role"] == "dedicated" and o["level"] < 2):
@@ -495,22 +547,8 @@ def hook_pretool(inp):
 
 def hook_stop(inp):
     st = load("limits-state.json", {})
-    ov = load("limits-override.json", None)
-    if ov and ov.get("rotate") and time.time() < ov.get("until", 0):
-        refresh()           # решение о смене подписки — по свежим данным, не по кэшу двухминутной давности
-    s = snapshot()
-    o = s["own"]
-    msg = None
-    if o and o["level"] == 2 and o.get("ov", {}).get("rotate"):
-        r = rotate(o["ov"])
-        if r:
-            refresh()
-            st["level"] = None   # следующая строка — по новой подписке
-            st["auto"] = True    # «продолжай» после смены подписки — и после хода пользователя
-            name, free, at = r
-            if free:
-                at, msg = time.time() + 20, f"[лимиты] Подписка переключена на {name} — продолжай работу с того места, где остановился."
-            o = dict(o, level=2, resume=at)
+    keep_rotating(calm=True)
+    o = snapshot()["own"]
     if not st.get("auto"):
         return
     if o and o["level"] == 2:
@@ -521,16 +559,16 @@ def hook_stop(inp):
         return
     # будильник уже стоит и сработает не позже нужного — второй не нужен; стоит на более позднее время (остался
     # от прежней подписки) — заменить, иначе тред проспит: старый увидит чужой wake_at и выйдет молча
-    if not msg and time.time() < st.get("wake_at", 0) <= at + 60:
+    if time.time() < st.get("wake_at", 0) <= at + 60:
         return
-    subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(at))] + ([msg] if msg else []),
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(at))],
                      start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL)
     st["wake_at"] = int(at)
     save("limits-state.json", st)
 
 
-def wake(at, msg=None):
+def wake(at):
     """Будильник: дождаться времени и разбудить тред (автоматизацию из хода автоматизации создать нельзя)."""
     time.sleep(max(0, at - time.time()))
     st = load("limits-state.json", {})
@@ -545,7 +583,7 @@ def wake(at, msg=None):
         except Exception:
             break
         time.sleep(15)
-    bb("thread", "tell", TID, msg or "[лимиты] Лимит восстановился — продолжай работу с того места, где остановился.",
+    bb("thread", "tell", TID, "[лимиты] Лимит восстановился — продолжай работу с того места, где остановился.",
        timeout=30)
 
 
@@ -554,7 +592,7 @@ def main():
     if not TID or (CDIR / "limits.off").exists() or (TDIR / "limits.off").exists():
         return
     if a[:1] == ["wake"] and len(a) > 1:
-        return wake(int(a[1]), a[2] if len(a) > 2 else None)
+        return wake(int(a[1]))
     if a[:1] == ["refresh"]:
         return refresh()
     if a[:1] == ["status"]:
