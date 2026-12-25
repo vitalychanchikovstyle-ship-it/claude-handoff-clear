@@ -23,6 +23,7 @@ USER_NUDGE = 0.30     # в ходе пользователя — только у
 NUDGE_STEP = 50000    # повтор напоминания каждые 50 тыс. роста контекста, пока ход не кончился
 AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|handoff\]|лимиты\])")
 INSERT_MAX = 9000
+HOOK_MAX = 9900         # вставку длиннее 10 000 знаков Claude Code уносит в файл (замер 25.12.2026: 9 961 — целиком, 10 084 — в файл)
 HANDOFF_MAX = 12000     # handoff длиннее — с первой попытки не принимается (просьба сократить), со второй — принимается
 REMIND_MAX = 600         # раздел «## Напоминание…» в STANDARD.md — при каждом сообщении и в просьбе о handoff
 STANDARD_MAX = 5000      # <папка треда>/STANDARD.md (правила треда) — вставляется при каждом старте, если не длиннее
@@ -268,6 +269,17 @@ def hook_prompt(inp):
     with Op() as op:
         d = op.d
         d["last_session"] = sid
+        pend = d.pop("pending", None)      # handoff, не поместившийся в стартовую вставку
+        if pend:
+            oplog(f"UserPromptSubmit: handoff вставлен ({len(pend)} симв.)")
+
+        def add(txt):
+            out = "\n\n".join(x for x in (pend, txt) if x)
+            if len(out) > HOOK_MAX:        # handoff важнее напоминания; напоминание придёт со следующим сообщением
+                out = pend
+            if out:
+                emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": out}})
+
         if not (inp.get("prompt") or "").lstrip().startswith("<task-notification>"):  # уведомление фона — не ход пользователя
             d["auto"] = bool(AUTO_RE.match(inp.get("prompt") or ""))
         if d["state"] == "FROZEN" and d.get("session_id") == sid and not p.startswith("сбрасываемся"):
@@ -278,8 +290,7 @@ def hook_prompt(inp):
             if d["state"] == "REQUESTED":
                 op.reset()
             oplog("«не сбрасывай»: запрет до конца сессии")
-            emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
-                  "additionalContext": "[handoff] Автосброс контекста отложен до конца этой сессии."}})
+            add("[handoff] Автосброс контекста отложен до конца этой сессии.")
         elif p.startswith("сбрасываемся"):  # явная просьба снимает запрет и счётчик неудач
             for k in ("ban_session", "fails", "fails_session"):
                 d.pop(k, None)
@@ -287,12 +298,12 @@ def hook_prompt(inp):
                 d.update(state="REQUESTED", reason="пользователь", req_time=time.time(), checks=0)
                 oplog("REQUESTED «сбрасываемся»")
             if d["state"] == "REQUESTED":
-                emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
-                      "additionalContext": ask_handoff("пользователь")}})
+                pend = None                # новый handoff перепишет прежний; его копия — в handoff-archive
+                add(ask_handoff("пользователь"))
+            else:
+                add("")
         else:
-            rem = reminder()
-            if rem:
-                emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": rem}})
+            add(reminder())
 
 
 MEMORY_RULE = """[память треда] Записывай сразу, в том же ходе, до ответа — не перед сбросом: после сброса контекста \
@@ -400,12 +411,16 @@ def hook_session_start(inp):
         head = (f"[handoff] Контекст треда очищен (причина: {d.get('reason')}). " + state_check(inp.get("cwd")) + kit_offer()
                 + f"Прежняя переписка треда — `python3 -I {KIT}/history.py` (оглавление; find ТЕКСТ; show СЕССИЯ). ")
         if text is not None and len(text) <= INSERT_MAX:
-            ctx = head + f"Ниже handoff предыдущей сессии (копия: {copy}). Продолжай по нему.\n\n" + text
-        else:
-            ctx = head + f"Первым действием прочитай {copy} и продолжай по нему."
-        emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": rule + "\n\n" + ctx}})
-        oplog(f"SessionStart: handoff вставлен ({'текст' if text is not None and len(text) <= INSERT_MAX else 'ссылка'}, {len(text or '')} симв.), было {d['state']} → NONE")
+            ctx, how = head + f"Ниже handoff предыдущей сессии (копия: {copy}). Продолжай по нему.\n\n" + text, "текст"
+        if text is None or len(text) > INSERT_MAX or len(ctx) > HOOK_MAX:
+            ctx, how = head + f"Первым действием прочитай {copy} и продолжай по нему.", "ссылка"
+        # вместе не помещается — правила сейчас, handoff с первым сообщением (hook_prompt): у каждой вставки свой предел
+        later = len(rule) + 2 + len(ctx) > HOOK_MAX
+        emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": rule if later else rule + "\n\n" + ctx}})
+        oplog(f"SessionStart: handoff {'отложен до первого сообщения' if later else 'вставлен'} ({how}, {len(text or '')} симв.), было {d['state']} → NONE")
         op.reset()
+        if later:
+            d["pending"] = ctx
         d.pop("fails", None)
         d.pop("fails_session", None)
 
