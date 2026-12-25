@@ -25,6 +25,7 @@ AUTO_RE = re.compile(r"^\s*\[(bb message from thread:|bb system\]|bb automation|
 INSERT_MAX = 9000
 HOOK_MAX = 9900         # вставку длиннее 10 000 знаков Claude Code уносит в файл (замер 25.12.2026: 9 961 — целиком, 10 084 — в файл)
 HANDOFF_MAX = 12000     # handoff длиннее — с первой попытки не принимается (просьба сократить), со второй — принимается
+READ_MAX = 6000         # файл длиннее в «Прочитать при старте» — с разделом, строками или «целиком — почему»; иначе вернуть один раз
 REMIND_MAX = 600         # раздел «## Напоминание…» в STANDARD.md — при каждом сообщении и в просьбе о handoff
 STANDARD_MAX = 5000      # <папка треда>/STANDARD.md (правила треда) — вставляется при каждом старте, если не длиннее
 STATE_MAX = (150, 6000)  # STATE.md: строк, символов; больше — после сброса первым делом сжать (это журнал, а не состояние)
@@ -32,6 +33,10 @@ IDLE_WAIT = 60
 CLEAR_TIMEOUT = 30
 SECTIONS = ["## Цель и рамки", "## Состояние", "## Дальнейшие действия", "## Прочитать при старте"]
 MODE_RE = re.compile(r"Режим:\s*(continue|await-user|finished)\b")
+# место в файле названо: раздел, строки, запись, «Название», файл:120, §3, #якорь — или «целиком — причина»
+PLACE_RE = re.compile(r"раздел|§|строк|запис|пункт|заметк|итог|вывод|начало|кон(?:ец|ца)|только|мест|хвост|последн|перв(?:ые|ую|ая)|\(с \d|стр\.|«[^»]+»|\.\w+[`]?:\d|\.\w+#\w|"
+                      r"целиком\s*(?:[—–:(-]|,?\s*потому)", re.I)
+LATER_RE = re.compile(r"по надобности|не (?:пере)?читать|не перечитывать|не открывать|уже известно|проверено и не менялось", re.I)
 
 TID = os.environ.get("BB_THREAD_ID", "")
 TDIR = (Path(os.environ["BB_THREAD_STORAGE"]) if os.environ.get("BB_THREAD_STORAGE") else STORAGE / TID) if TID else None
@@ -151,9 +156,46 @@ def next_nnn():
     return f"{n + 1:03d}"
 
 
-def handoff_errors(text, size=True):
+def unmarked_reads(text, cwd=None):
+    """Большие файлы из «Прочитать при старте», у которых не сказано, что в них читать. Не нашли файл — не проверяем."""
+    m = re.search(r"^## Прочитать при старте[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if not m:
+        return []
+    bases = [TDIR, Path(cwd or ".")] + [Path(x) for x in re.findall(r"(?<![\w.])/[\w./-]+", "\n".join(re.findall(r"^Папка.*$", text, re.M)))]
+    found = []
+    for line in m.group(1).splitlines():
+        later = LATER_RE.search(line)
+        if later:                       # отложенное и уже известное на старте не читают
+            line = line[:later.start()]
+        line = re.sub(r"`[^`]*`", lambda q: "" if " " in q[0] else q[0], line)     # `python3 x.py …` — команда, а не чтение
+        for part in re.split(r";|\.\s", line):
+            if PLACE_RE.search(part):
+                continue
+            for name in re.findall(r"[\w~./-]+\.\w{1,5}\b", part):
+                if Path(name).name in ("STATE.md", "STANDARD.md"):    # их размер держат свои пределы
+                    continue
+                for b in bases:
+                    f = b / os.path.expanduser(name)
+                    try:
+                        if not f.is_file():
+                            continue
+                        n = len(f.read_text(encoding="utf-8", errors="replace")) if f.stat().st_size > READ_MAX else 0
+                    except OSError:
+                        continue
+                    if n > READ_MAX and (name, n) not in found:
+                        found.append((name, n))
+                    break
+    return found
+
+
+def handoff_errors(text, first=True, cwd=None):
     errs = ([f"handoff {len(text)} симв. > {HANDOFF_MAX}: сократи — детали и перечни в файлы, в handoff только ссылки на них"]
-            if size and len(text) > HANDOFF_MAX else [])
+            if first and len(text) > HANDOFF_MAX else [])
+    big = unmarked_reads(text, cwd) if first else []
+    if big:
+        errs.append("в «Прочитать при старте» не сказано, что читать в больших файлах: "
+                    + ", ".join(f"{f} ({n} симв.)" for f, n in big[:5])
+                    + " — назови раздел или строки, либо «целиком — почему»")
     errs += [f"нет раздела «{s}»" for s in SECTIONS if not re.search(r"^" + re.escape(s), text, re.M)]
     if not MODE_RE.search(text):
         errs.append("нет строки «Режим: continue|await-user|finished»")
@@ -168,7 +210,9 @@ def ask_handoff(reason, extra=""):
     s = (f"[handoff] Пора сбросить контекст треда ({what}). Напиши {TDIR}/HANDOFF.md по {RULES} "
          f"(§6 шаблон): обязательно разделы «## Цель и рамки», «## Состояние», «## Дальнейшие действия», "
          f"«## Прочитать при старте» и строка «Режим: continue|await-user|finished»; объём до {HANDOFF_MAX} симв. "
-         f"(ориентир 20–80 строк): детали — в файлах, в handoff ссылки. ")
+         f"(ориентир 20–80 строк): детали — в файлах, в handoff ссылки. "
+         "«Прочитать при старте» размечай: файл — раздел или строки — для какого действия; источники следующих действий — "
+         "рядом с действием; «Уже известно, не открывать» — файл, версия, где записан вывод. ")
     if reason == "пользователь":
         s += "Пользователь сам попросил сброс — в «## Ошибки и тупики» опиши, что пробовали и почему не сработало. "
     rem = reminder()
@@ -227,9 +271,11 @@ def hook_stop(inp):
             errs = ["HANDOFF.md не обновлён после запроса"]
         else:
             text = hp.read_text(encoding="utf-8", errors="replace")
-            errs = handoff_errors(text, size=d.get("checks", 0) == 0)   # повтор: размер не повод отменять сброс
+            errs = handoff_errors(text, d.get("checks", 0) == 0, inp.get("cwd"))   # повтор: размер и разметка не повод отменять сброс
             if not errs and len(text) > HANDOFF_MAX:
                 oplog(f"handoff {len(text)} симв. > {HANDOFF_MAX} — принят со второй попытки")
+            if not errs and d.get("checks") and unmarked_reads(text, inp.get("cwd")):
+                oplog("handoff без разметки чтения — принят со второй попытки")
         if errs:
             d["checks"] = d.get("checks", 0) + 1
             if d["checks"] >= 2:
@@ -409,7 +455,9 @@ def hook_session_start(inp):
         except Exception:
             text = None
         head = (f"[handoff] Контекст треда очищен (причина: {d.get('reason')}). " + state_check(inp.get("cwd")) + kit_offer()
-                + f"Прежняя переписка треда — `python3 -I {KIT}/history.py` (оглавление; find ТЕКСТ; show СЕССИЯ). ")
+                + f"Прежняя переписка треда — `python3 -I {KIT}/history.py` (оглавление; find ТЕКСТ; show СЕССИЯ). "
+                + "Читай сначала отмеченное к первому действию, остальное — когда дойдёт; у большого файла — сперва размер и оглавление, "
+                  "потом раздел; не хватает для правильного шага — дочитай. ")
         if text is not None and len(text) <= INSERT_MAX:
             ctx, how = head + f"Ниже handoff предыдущей сессии (копия: {copy}). Продолжай по нему.\n\n" + text, "текст"
         if text is None or len(text) > INSERT_MAX or len(ctx) > HOOK_MAX:
